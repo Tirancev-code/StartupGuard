@@ -138,7 +138,7 @@ from engine import (
     RULE_TASK_PREFIX,
     RULE_VALUE,
 )
-from scanners import REGISTRY_TARGETS
+from scanners import REGISTRY_TARGETS, startup_shortcut_fingerprint
 from task_scanner import TASK_CATEGORIES, is_system_task
 from service_scanner import (SERVICE_ACTIONS, SERVICE_CATEGORIES, SERVICE_PREFIX, START_MODES,
                              STATES, ServiceEntry, executable_path)
@@ -273,6 +273,10 @@ def apply_theme(
         application._startup_monitor_system_style = application.style().name()
 
     theme = theme_name.strip().lower()
+    application._startup_monitor_dark_search = theme == "dark"
+    for widget in application.allWidgets():
+        if isinstance(widget, SearchField):
+            widget.set_dark_placeholder(application._startup_monitor_dark_search)
     if theme not in ("light", "dark"):
         original_style = application._startup_monitor_system_style
         if application.style().name() != original_style:
@@ -440,6 +444,14 @@ class QCheckBox(QtCheckBox):
         painter = QPainter(self)
         _paint_checkbox(painter, _checkbox_rect(area), self.checkState(), option.palette, self.isEnabled())
         painter.end()
+
+
+class SearchField(QLineEdit):
+    def set_dark_placeholder(self, dark: bool) -> None:
+        palette = QPalette()
+        if dark:
+            palette.setColor(QPalette.ColorRole.PlaceholderText, QColor("#A0A0A0"))
+        self.setPalette(palette)
 
 
 class CheckboxDelegate(QStyledItemDelegate):
@@ -1198,7 +1210,8 @@ class SettingsWindow(QDialog):
 
     def _add_table_search(self, tab, table, columns, cancel=lambda: None, total=None) -> None:
         controls = QHBoxLayout()
-        field = QLineEdit(tab)
+        field = SearchField(tab)
+        field.set_dark_placeholder(getattr(QApplication.instance(), "_startup_monitor_dark_search", False))
         field.setPlaceholderText("Поиск...")
         field.setAccessibleName("Поиск")
         field.setClearButtonEnabled(True)
@@ -2870,11 +2883,10 @@ class SettingsWindow(QDialog):
             self.confirm_remove_base_startup,
             self.cancel_remove_base_startup,
         )
+        self.base_startup_confirmation_label.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.base_startup_confirmation)
 
-        self.pending_base_startup_removals: List[
-            tuple[str, str]
-        ] = []
+        self.pending_base_startup_removals: list[tuple[str, str, str, str | None]] = []
 
         self._add_table_search(tab, self.base_startup_table, (2, 3, 4), self.cancel_remove_base_startup)
         tabs.addTab(tab, "Автозагрузка")
@@ -3013,16 +3025,17 @@ class SettingsWindow(QDialog):
 
     def _checked_base_startup_items(
         self,
-    ) -> List[tuple[str, str]]:
-        items: List[tuple[str, str]] = []
+    ) -> list[tuple[str, str, str]]:
+        items = []
 
         for row in range(self.base_startup_table.rowCount()):
             if self.base_startup_table.isRowHidden(row):
                 continue
             select_item = self.base_startup_table.item(row, 0)
             path_item = self.base_startup_table.item(row, 4)
+            fingerprint = self.base_startup_table.item(row, 5)
 
-            if select_item is None or path_item is None:
+            if select_item is None or path_item is None or fingerprint is None:
                 continue
 
             if select_item.checkState() != Qt.CheckState.Checked:
@@ -3036,6 +3049,7 @@ class SettingsWindow(QDialog):
                 (
                     path_item.text(),
                     str(source),
+                    fingerprint.text(),
                 )
             )
 
@@ -3084,61 +3098,49 @@ class SettingsWindow(QDialog):
             QMessageBox.information(
                 self,
                 "StartupGuard",
-                "Отметьте записи автозагрузки, которые нужно удалить из списка.",
+                "Отметьте записи автозагрузки, которые нужно удалить.",
             )
             return
 
-        self.pending_base_startup_removals = items
+        pending = []
+        for key, source, fingerprint in items:
+            content_hash = None
+            if source == "folder":
+                try:
+                    content_hash = startup_shortcut_fingerprint(key, self.engine.folders)
+                except (OSError, ValueError):
+                    pass  # The operation will report the error without deleting the file.
+            pending.append((key, source, fingerprint, content_hash))
+        self.pending_base_startup_removals = pending
 
         if len(items) == 1:
             self.base_startup_confirmation_label.setText(
-                "Удалить эту запись из списка "
-                "«Автозагрузка»?\n"
+                "Удалить эту запись из реестра или папки автозагрузки и перенести в «Запрещённые»?\n"
                 f"{items[0][0]}"
             )
         else:
             self.base_startup_confirmation_label.setText(
-                "Удалить отмеченные записи "
-                f"({len(items)}) из списка "
-                "«Автозагрузка»?"
+                f"Удалить отмеченные записи ({len(items)}) из реестра или папки автозагрузки "
+                "и перенести в «Запрещённые»?"
             )
 
         self.base_startup_confirmation.setVisible(True)
 
     def confirm_remove_base_startup(self) -> None:
-        items = list(
-            self.pending_base_startup_removals
-        )
-
+        visible_checked = set(self._checked_base_startup_items())
+        items = [item for item in self.pending_base_startup_removals if item[:3] in visible_checked]
+        self.cancel_remove_base_startup()
         if not items:
-            self.base_startup_confirmation.setVisible(False)
             return
-
-        for key, source in items:
-            if source == "folder":
-                self.engine.base_folders.pop(key, None)
-            elif source == "registry":
-                self.engine.base_registry.pop(key, None)
-
-        self.store.save_startup_baseline(
-            self.engine.base_folders,
-            self.engine.base_registry,
-        )
-        self.engine.reload_all(create_baselines=False)
-        self.engine.log(
-            "SETTINGS",
-            "gui",
-            "base_startup_remove",
-            f"{len(items)} item(s) removed",
-            "SUCCESS",
-        )
-
-        self.pending_base_startup_removals = []
-        self.base_startup_confirmation.setVisible(False)
-        self._reset_path_information(
-            self.base_startup_information
-        )
+        results = []
+        for key, source, fingerprint, content_hash in items:
+            error = self.engine.delete_base_startup(key, source, fingerprint, content_hash)
+            results.append(f"{key}: {error or 'удалено, перенесено в «Запрещённые»'}")
+        self.base_startup_information.setTextFormat(Qt.TextFormat.PlainText)
+        self.base_startup_information.setText("\n".join(results))
         self._populate_base_startup_table()
+        self.refresh_decision_lists()
+        self._refresh_log_if_changed()
 
     def cancel_remove_base_startup(self) -> None:
         self.pending_base_startup_removals = []

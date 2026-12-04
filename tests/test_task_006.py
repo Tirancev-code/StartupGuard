@@ -5,7 +5,8 @@ from unittest.mock import MagicMock, Mock, patch
 
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QStyle, QStyleOptionButton, QTabWidget
+from PySide6.QtGui import QPalette
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QStyle, QStyleOptionButton, QTabWidget
 
 from config_store import ConfigStore, Paths
 from engine import MonitorEngine, ReviewItem
@@ -227,3 +228,117 @@ class Task006Tests(TestCase):
             self.assertEqual(self.engine.commit_review([changed], defer_review=True), [])
             registry.DeleteValue.assert_called_once_with(registry.OpenKey.return_value, "Example")
             self.assertEqual(self.store.load_allowed_denied(), ({}, {key: changed.item_hash}))
+
+    def test_startup_delete_confirmation_only_deletes_visible_shortcut_and_updates_tables(self):
+        folder = self.paths.app.resolve()
+        exe = folder / "Target.exe"
+        shown, hidden = folder / "Visible.lnk", folder / "Hidden.lnk"
+        for path in (exe, shown, hidden):
+            path.write_bytes(b"entry")
+        key, hidden_key = str(shown), str(hidden)
+        fingerprint = stable_hash(key)
+        self.store.save_locations({str(folder): "1"}, {})
+        self.store.save_startup_baseline({key: fingerprint, hidden_key: stable_hash(hidden_key)}, {})
+        self.store.save_allowed_denied({key: fingerprint}, {})
+        self.engine.reload_all()
+        window = SettingsWindow(self.engine, self.store, self.paths, Mock(), Mock(), lambda: False)
+        self.addCleanup(window.close)
+        table = window.base_startup_table
+        tab = table.parentWidget()
+        window.findChild(QTabWidget).setCurrentWidget(tab)
+        window.show()
+        field = window.tab_searches[tab]
+        for row in range(table.rowCount()):
+            table.item(row, 0).setCheckState(Qt.CheckState.Checked)
+        window.remove_checked_base_startup()
+        field.setText("visible")
+        self.assertFalse(window.pending_base_startup_removals)
+        QTest.qWait(180)
+        # A hidden row must be excluded even if programmatically checked.
+        for row in range(table.rowCount()):
+            table.item(row, 0).setCheckState(Qt.CheckState.Checked)
+        window.remove_checked_base_startup()
+        self.assertEqual(len(window.pending_base_startup_removals), 1)
+        self.assertTrue(shown.exists())
+        self.assertTrue(window.base_startup_confirmation.isVisible())
+        next(button for button in window.base_startup_confirmation.findChildren(QPushButton) if button.text() == "ОК").click()
+        self.assertFalse(shown.exists())
+        self.assertTrue(hidden.exists())
+        self.assertTrue(exe.exists())
+        self.assertEqual(self.store.load_allowed_denied(), ({}, {key: fingerprint}))
+        self.assertEqual(set(self.store.load_baselines()[0]), {hidden_key})
+        self.assertEqual(table.rowCount(), 1)
+        self.assertTrue(table.isRowHidden(0))
+        self.assertEqual(window.denied_table.rowCount(), 1)
+        self.assertGreater(window.log_table.rowCount(), 0)
+        self.assertIn("REMOVE_FILE", self.paths.log.read_text(encoding="utf-8"))
+
+    def test_startup_delete_refuses_stale_shortcut_executable_and_save_error(self):
+        from hashlib import sha256
+
+        folder = self.paths.app.resolve()
+        shortcut, exe = folder / "Entry.lnk", folder / "Program.exe"
+        for path in (shortcut, exe):
+            path.write_bytes(b"new")
+        baseline = {str(path): stable_hash(str(path)) for path in (shortcut, exe)}
+        self.store.save_locations({str(folder): "1"}, {})
+        self.store.save_startup_baseline(baseline, {})
+        self.store.save_allowed_denied(baseline, {})
+        self.engine.reload_all()
+        self.assertIn("изменился", self.engine.delete_base_startup(str(shortcut), "folder", baseline[str(shortcut)], sha256(b"old").hexdigest()))
+        self.assertIn("только ярлыки", self.engine.delete_base_startup(str(exe), "folder", baseline[str(exe)], sha256(b"new").hexdigest()))
+        self.assertTrue(shortcut.exists())
+        self.assertTrue(exe.exists())
+        self.assertEqual(self.store.load_allowed_denied(), (baseline, {}))
+
+        write = self.store._write
+
+        def fail_denied(path, parser):
+            if path == self.paths.denied:
+                raise PermissionError("test")
+            write(path, parser)
+
+        with patch.object(self.store, "_write", side_effect=fail_denied):
+            error = self.engine.delete_base_startup(str(shortcut), "folder", baseline[str(shortcut)], sha256(b"new").hexdigest())
+        self.assertIn("Запись удалена, но", error)
+        self.assertEqual(self.store.load_allowed_denied(), (baseline, {}))
+        self.assertEqual(self.store.load_baselines()[0], baseline)
+
+    def test_startup_delete_checks_live_registry_and_does_not_change_lists_on_error(self):
+        key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run|Example"
+        fingerprint = stable_hash(f"{key}|command.exe")
+        baseline = {key: fingerprint}
+        self.store.save_startup_baseline({}, baseline)
+        self.store.save_allowed_denied(baseline, {})
+        self.engine.reload_all()
+        registry = MagicMock(KEY_WOW64_64KEY=256, KEY_WOW64_32KEY=512, KEY_QUERY_VALUE=1, KEY_SET_VALUE=2)
+        with patch("scanners.winreg", registry):
+            registry.QueryValueEx.return_value = ("other.exe", 1)
+            self.assertIn("изменилась", self.engine.delete_base_startup(key, "registry", fingerprint, None))
+            registry.DeleteValue.assert_not_called()
+            registry.QueryValueEx.side_effect = FileNotFoundError
+            self.assertIn("отсутствует", self.engine.delete_base_startup(key, "registry", fingerprint, None))
+            registry.DeleteValue.assert_not_called()
+            registry.QueryValueEx.side_effect = None
+            registry.QueryValueEx.return_value = ("command.exe", 1)
+            registry.DeleteValue.side_effect = PermissionError
+            self.assertTrue(self.engine.delete_base_startup(key, "registry", fingerprint, None))
+            self.assertEqual(self.store.load_baselines()[1], baseline)
+            self.assertEqual(self.store.load_allowed_denied(), (baseline, {}))
+            registry.DeleteValue.reset_mock(side_effect=True)
+            self.assertEqual(self.engine.delete_base_startup(key, "registry", fingerprint, None), "")
+            registry.DeleteValue.assert_called_once_with(registry.OpenKey.return_value, "Example")
+        self.assertEqual(self.store.load_baselines()[1], {})
+        self.assertEqual(self.store.load_allowed_denied(), ({}, baseline))
+
+    def test_search_placeholder_color_updates_in_open_settings(self):
+        if not hasattr(self.app, "_startup_monitor_system_style"):
+            self.addCleanup(delattr, self.app, "_startup_monitor_system_style")
+        self.addCleanup(apply_theme, self.app, "System")
+        window = SettingsWindow(self.engine, self.store, self.paths, Mock(), Mock(), lambda: False)
+        self.addCleanup(window.close)
+        role = QPalette.ColorRole.PlaceholderText
+        apply_theme(self.app, "Dark")
+        self.assertTrue(all(field.palette().color(role).name() == "#a0a0a0" for field in window.tab_searches.values()))
+        apply_theme(self.app, "Light")
+        self.assertTrue(all(field.palette().color(role) == self.app.palette().color(role) for field in window.tab_searches.values()))

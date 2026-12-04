@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, Optional, TYPE_CHECKING
@@ -55,6 +56,22 @@ def file_content_fingerprint(path: str) -> str | None:
             return hashlib.file_digest(source, "sha256").hexdigest()
     except FileNotFoundError:
         return None
+
+
+def startup_shortcut_fingerprint(path: str, locations: Dict[str, str]) -> str | None:
+    shortcut = Path(path)
+    if not shortcut.is_absolute() or shortcut.suffix.casefold() not in (".lnk", ".url"):
+        raise ValueError("Из папки автозагрузки можно удалять только ярлыки .lnk и .url.")
+    if not any(enabled == "1" and Path(os.path.expandvars(folder)).resolve() == shortcut.parent
+               for folder, enabled in locations.items()):
+        raise ValueError("Ярлык не находится в контролируемой папке автозагрузки.")
+    try:
+        info = shortcut.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("Удаление ссылок файловой системы и точек повторной обработки запрещено.")
+    return file_content_fingerprint(path)
 
 
 def scan_folders(locations: Dict[str, str]) -> Dict[str, str]:
@@ -213,7 +230,8 @@ def delete_registry_value(key_spec: str) -> bool:
     return False
 
 
-def verify_deferred_registry_value(key_spec: str, expected: str, *, delete: bool = False) -> str | None:
+def verify_deferred_registry_value(key_spec: str, expected: str, *, delete: bool = False,
+                                   first_open_view: bool = False) -> str | None:
     """Return the live fingerprint, or None if absent. Delete only the value just checked."""
     path, _, value_name = key_spec.rpartition("|")
     hive_name, _, subkey = path.partition("\\")
@@ -229,6 +247,8 @@ def verify_deferred_registry_value(key_spec: str, expected: str, *, delete: bool
             try:
                 data, _kind = winreg.QueryValueEx(key, value_name)
             except FileNotFoundError:
+                if first_open_view:
+                    return None
                 continue
             current = stable_hash(f"{key_spec}|{data}")
             if delete and current == expected:

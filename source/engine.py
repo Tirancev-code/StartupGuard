@@ -13,7 +13,7 @@ from typing import Dict, Iterable, List
 
 from config_store import ConfigStore, Paths
 from scanners import (delete_registry_value, delete_task, file_content_fingerprint, scan_folders, scan_registry,
-                      scan_tasks, verify_deferred_registry_value)
+                      scan_tasks, stable_hash, startup_shortcut_fingerprint, verify_deferred_registry_value)
 from task_scanner import (START_BOUNDARY_TASKS, TASK_CATEGORIES, TASK_FIELDS, TRIGGER_LABELS,
                           TaskDeletion, TaskEntry, TaskSnapshot, is_logon_task_path, is_system_task, only_start_boundary_changed)
 from logon_task import LogonState, logon_task, read_receipt
@@ -1163,6 +1163,49 @@ class MonitorEngine:
                     return TaskDeletion("deleted", error=detail)
                 self.base_tasks = baseline
             return result
+
+    def delete_base_startup(self, key: str, source: str, fingerprint: str, content_hash: str | None) -> str:
+        """Return a diagnostic on failure. Only update lists after actual deletion."""
+        file_item = source == "folder"
+        event, kind = ("REMOVE_FILE", "file") if file_item else ("REMOVE_REGISTRY", "reg")
+        with self.lock:
+            try:
+                folders, registry, _ = self.store.load_baselines()
+                baseline = folders if file_item else registry
+                if source not in ("folder", "registry") or baseline.get(key) != fingerprint:
+                    raise ValueError("Исходный список изменился; обновите таблицу.")
+                allowed, denied = self.store.load_allowed_denied()
+                if file_item:
+                    current = startup_shortcut_fingerprint(key, self.folders)
+                    if current is None:
+                        raise ValueError("Ярлык уже отсутствует.")
+                    if stable_hash(key) != fingerprint or current != content_hash:
+                        raise ValueError("Ярлык изменился или не был прочитан; выберите его заново.")
+                    Path(key).unlink()
+                else:
+                    current = verify_deferred_registry_value(key, fingerprint, delete=True, first_open_view=True)
+                    if current is None:
+                        raise ValueError("Запись реестра уже отсутствует.")
+                    if current != fingerprint:
+                        raise ValueError("Запись реестра изменилась; удаление отменено.")
+            except (OSError, ValueError) as error:
+                detail = str(error) if isinstance(error, ValueError) else f"Не удалось удалить запись: {type(error).__name__}."
+                self.log(event, kind, key, detail, "FAILED")
+                return detail
+
+            baseline.pop(key)
+            allowed.pop(key, None)
+            denied[key] = fingerprint
+            try:
+                self.store.save_startup_removal(folders, registry, allowed, denied)
+            except OSError as error:
+                detail = f"Запись удалена, но не удалось обновить списки: {error}"
+                self.log(event, kind, key, detail, "WARNING")
+                return detail
+            self.base_folders, self.base_registry = folders, registry
+            self.allowed, self.denied = allowed, denied
+            self.log(event, kind, key, "Запись автозагрузки удалена и перенесена в «Запрещённые».", "SUCCESS")
+            return ""
 
     def cancel_review(self, items: Iterable[ReviewItem]) -> None:
         expiry = datetime.now() + timedelta(minutes=60)

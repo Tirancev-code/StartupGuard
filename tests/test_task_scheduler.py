@@ -8,7 +8,13 @@ from unittest.mock import Mock, patch
 from config_store import ConfigStore, Paths
 from engine import MonitorEngine, ReviewItem, RULE_TASK_PREFIX
 from service_scanner import ServiceSnapshot
-from task_scanner import TASK_NS, TaskDeletion, TaskEntry, TaskSnapshot, delete_task, scan_tasks
+from task_scanner import TASK_NS, TaskDeletion, TaskEntry, TaskSnapshot, _entry, delete_task, scan_tasks
+
+
+BOUNDARY_TASKS = (
+    r"\Microsoft\Windows\Flighting\OneSettings\RefreshCache",
+    r"\Microsoft\Windows\SoftwareProtectionPlatform\SvcRestartTask",
+)
 
 
 def xml(argument="alpha", trigger="LogonTrigger", date="2026-01-01"):
@@ -144,6 +150,50 @@ class EngineTests(unittest.TestCase):
         self.key = "\\Папка\\Задание"
         self.entry = TaskEntry("example.exe", "hash-now")
         self.rule = RULE_TASK_PREFIX + "\\Папка"
+
+    def test_exact_system_task_boundary_changes_require_full_hash_match(self):
+        def task(path, date, transform=lambda text: text, enabled=True):
+            definition = xml().replace("<LogonTrigger/>", f"<LogonTrigger><StartBoundary>{date}</StartBoundary></LogonTrigger>")
+            return _entry(SimpleNamespace(Xml=transform(definition), Enabled=enabled), path)
+
+        other = BOUNDARY_TASKS[0] + "Extra"
+        paths = (*BOUNDARY_TASKS, other)
+        old = {path: task(path, "2026-01-01T00:00:00") for path in paths}
+        self.scan_tasks.return_value = TaskSnapshot(old)
+        engine = MonitorEngine(self.store, self.paths)
+        self.assertEqual(engine.monitor_tick(), [])
+        new = {path: task(path, "2026-02-01T00:00:00") for path in paths}
+        self.scan_tasks.return_value = TaskSnapshot(new)
+        # The proof also works after restarting with details saved in the existing INI format.
+        engine = MonitorEngine(self.store, self.paths)
+        self.assertEqual([item.key for item in engine.monitor_tick()], [other])
+        self.assertNotEqual(old[paths[0]].fingerprint, new[paths[0]].fingerprint)
+
+        for edit, enabled in (
+            (lambda text: text.replace("example.exe", "changed.exe"), True),
+            (lambda text: text.replace("alpha", "beta"), True),
+            (lambda text: text, False),
+            (lambda text: text.replace("id=\"p\"", "id=\"q\""), True),  # Not in displayed fields.
+            (lambda text: text.replace("LogonTrigger", "BootTrigger"), True),
+            (lambda text: text.replace("<StartBoundary>", "<EndBoundary>").replace("</StartBoundary>", "</EndBoundary>"), True),
+            (lambda text: text.replace("</Triggers>", "<BootTrigger/></Triggers>"), True),
+        ):
+            with self.subTest(edit=edit, enabled=enabled):
+                self.scan_tasks.return_value = TaskSnapshot({path: task(path, "2026-02-01T00:00:00", edit, enabled)
+                                                             for path in BOUNDARY_TASKS})
+                engine.request_task_scan()
+                self.assertEqual([item.key for item in engine.monitor_tick()], list(BOUNDARY_TASKS))
+
+        self.scan_tasks.return_value = TaskSnapshot(new)
+        self.store.save_allowed_denied({}, {paths[0]: old[paths[0]].fingerprint,
+                                           RULE_TASK_PREFIX + r"\Microsoft\Windows\SoftwareProtectionPlatform": "*"})
+        engine.request_task_scan()
+        self.assertEqual([item.key for item in engine.monitor_tick()], list(paths))
+        self.store.save_allowed_denied({}, {})
+        engine.task_details.pop(paths[0])
+        engine.base_tasks.pop(paths[1])
+        self.assertEqual([(item.key, item.status) for item in engine.monitor_tick()],
+                         [(paths[0], "Modified"), (paths[1], "New"), (other, "Modified")])
 
     def test_migration_of_empty_and_nonempty_bases(self):
         for old in (b"", b"[BaseTasks]\n\\Old=HASH\n"):

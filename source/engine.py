@@ -13,7 +13,8 @@ from typing import Dict, Iterable, List
 
 from config_store import ConfigStore, Paths
 from scanners import delete_registry_value, delete_task, scan_folders, scan_registry, scan_tasks
-from task_scanner import TASK_CATEGORIES, TASK_FIELDS, TRIGGER_LABELS, TaskDeletion, TaskEntry, TaskSnapshot, is_system_task
+from task_scanner import (START_BOUNDARY_TASKS, TASK_CATEGORIES, TASK_FIELDS, TRIGGER_LABELS,
+                          TaskDeletion, TaskEntry, TaskSnapshot, is_system_task, only_start_boundary_changed)
 from service_scanner import (SERVICE_ACTIONS, SERVICE_CATEGORIES, SERVICE_FIELDS, START_MODES,
                              ServiceEntry, ServiceSnapshot, perform_action, probe_actions, scan_services)
 
@@ -289,6 +290,8 @@ class MonitorEngine:
                 if name in self.task_rechecks:
                     items.append(self._changed_task(name, entry))
                 else:
+                    if self._ignore_task_start_boundary(name, entry):
+                        continue
                     changes = self._task_changes(name, entry, self.denied.get(name) or self.allowed.get(name) or self.base_tasks.get(name))
                     previous_count = len(items)
                     self._process_item(
@@ -551,6 +554,16 @@ class MonitorEngine:
     @staticmethod
     def _task_field_values(entry: TaskEntry) -> list[str] | dict[str, str]:
         return entry.fields if isinstance(entry.fields, dict) else list(entry.fields)
+
+    def _ignore_task_start_boundary(self, path: str, entry: TaskEntry) -> bool:
+        if path.casefold() not in START_BOUNDARY_TASKS or path in self.denied:
+            return False
+        if self._matching_decision_rule(self.denied, path, path, "task"):
+            return False
+        previous = self.allowed.get(path, self.base_tasks.get(path) if self.task_baseline_current else None)
+        return bool(previous and previous != entry.fingerprint and only_start_boundary_changed(
+            path, entry, previous, self.task_details.get(path, {}).get(previous),
+        ))
 
     def _save_task_details(self, hashes, details, *, migrate=False) -> None:
         self.store.save_task_baseline(hashes, migrate=migrate, details={

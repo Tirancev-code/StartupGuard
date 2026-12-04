@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 from xml.etree import ElementTree as ET
 
@@ -16,6 +16,10 @@ TASK_CATEGORIES = {
     "MonitorTasksThirdParty": "Сторонние",
 }
 TASK_FIELDS = ("Команда", "Состояние", "Триггер", "Параметры запуска")
+START_BOUNDARY_TASKS = frozenset(path.casefold() for path in (
+    r"\Microsoft\Windows\Flighting\OneSettings\RefreshCache",
+    r"\Microsoft\Windows\SoftwareProtectionPlatform\SvcRestartTask",
+))
 TRIGGER_LABELS = {
     "LogonTrigger": "при входе", "BootTrigger": "при запуске системы",
     "TimeTrigger": "по времени", "CalendarTrigger": "по расписанию",
@@ -30,6 +34,7 @@ class TaskEntry:
     fingerprint: str
     category: str = "MonitorTasksThirdParty"
     fields: tuple[str, ...] | dict[str, str] = ()
+    definition: tuple[int, str] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -125,6 +130,35 @@ def _record_fields(fields: dict[str, str], parent: ET.Element | None, prefix: st
             fields[label] = node.text or "задано"
 
 
+def _definition_xml(definition: ET.Element) -> str:
+    return ET.canonicalize(ET.tostring(definition, encoding="unicode"))
+
+
+def only_start_boundary_changed(path: str, entry: TaskEntry, previous_hash: str, previous_fields: object) -> bool:
+    if path.casefold() not in START_BOUNDARY_TASKS or entry.definition is None or not isinstance(previous_fields, dict):
+        return False
+    enabled, xml = entry.definition
+    definition = ET.fromstring(xml)
+    triggers = definition.find(_qualified("Triggers"))
+    if triggers is None:
+        return False
+    restored = False
+    for index, trigger in enumerate(triggers, 1):
+        boundaries = trigger.findall(_qualified("StartBoundary"))
+        if not boundaries:
+            continue
+        label = "Триггер" if index == 1 else f"Триггер {index}"
+        old = previous_fields.get(f"{label} / StartBoundary")
+        if (len(boundaries) != 1 or len(boundaries[0]) or not boundaries[0].text
+                or not isinstance(old, str) or not old or old == "задано"):
+            return False
+        if boundaries[0].text != old:
+            boundaries[0].text = old
+            restored = True
+    # Previous display fields are candidate values only. The original full hash proves the match.
+    return restored and stable_hash(f"{path}|{enabled}|{_definition_xml(definition)}") == previous_hash
+
+
 def _entry(task, path: str) -> TaskEntry:
     root = ET.fromstring(task.Xml)
     actions = root.find(_qualified("Actions"))
@@ -165,7 +199,7 @@ def _entry(task, path: str) -> TaskEntry:
             if node.tail and not node.tail.strip():
                 node.tail = None
         definition.append(section)
-    xml = ET.canonicalize(ET.tostring(definition, encoding="unicode"))
+    xml = _definition_xml(definition)
     enabled = int(bool(task.Enabled))
     # Keep COM-1 fingerprints: only definition sections and Enabled, never runtime properties.
     author = root.findtext(f"{_qualified('RegistrationInfo')}/{_qualified('Author')}", "")
@@ -181,7 +215,7 @@ def _entry(task, path: str) -> TaskEntry:
     _record_fields(fields, root.find(_qualified("Settings")), "Параметр / ", skip=("Enabled",))
     return TaskEntry(
         "; ".join(display), stable_hash(f"{path}|{enabled}|{xml}"), task_category(path, author),
-        fields,
+        fields, (enabled, xml) if path.casefold() in START_BOUNDARY_TASKS else None,
     )
 
 

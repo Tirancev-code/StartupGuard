@@ -258,63 +258,21 @@ def apply_theme(
     application: QApplication,
     theme_name: str,
 ) -> None:
-    if not hasattr(
-        application,
-        "_startup_monitor_system_palette",
-    ):
-        application._startup_monitor_system_palette = QPalette(
-            application.palette()
-        )
+    if not hasattr(application, "_startup_monitor_system_style"):
+        application._startup_monitor_system_style = application.style().name()
 
     theme = theme_name.strip().lower()
-    style_hints = application.styleHints()
-
-    if hasattr(style_hints, "setColorScheme"):
-        if theme == "light":
-            style_hints.setColorScheme(
-                Qt.ColorScheme.Light
-            )
-            application.setStyleSheet(
-                "QHeaderView::section {"
-                "background-color: #d2d2d2;"
-                "color: #000000;"
-                "}"
-            )
-        elif theme == "dark":
-            style_hints.setColorScheme(
-                Qt.ColorScheme.Dark
-            )
-            application.setStyleSheet("")
-        else:
-            style_hints.setColorScheme(
-                Qt.ColorScheme.Unknown
-            )
-            application.setStyleSheet("")
-
+    if theme not in ("light", "dark"):
+        original_style = application._startup_monitor_system_style
+        if application.style().name() != original_style:
+            application.setStyle(original_style)
+        # An unresolved palette clears the application override and follows the current OS palette.
+        application.setPalette(QPalette())
         return
 
-    if theme == "system":
-        system_palette = getattr(
-            application,
-            "_startup_monitor_system_palette",
-            None,
-        )
-
-        if system_palette is not None:
-            application.setPalette(
-                QPalette(system_palette)
-            )
-
-        application.setStyleSheet("")
-        return
-
-    palette = QPalette(
-        getattr(
-            application,
-            "_startup_monitor_system_palette",
-            application.palette(),
-        )
-    )
+    if application.style().name().casefold() != "fusion":
+        application.setStyle("Fusion")
+    palette = application.style().standardPalette()
 
     if theme == "dark":
         palette.setColor(
@@ -392,7 +350,6 @@ def apply_theme(
         )
 
     application.setPalette(palette)
-    application.setStyleSheet("")
 
 
 def item_type_colour(

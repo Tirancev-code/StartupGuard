@@ -267,6 +267,8 @@ class EngineTests(unittest.TestCase):
         hashes = {self.key: self.entry.fingerprint, system: self.entry.fingerprint}
         self.store.save_task_baseline(hashes, migrate=True)
         engine = MonitorEngine(self.store, self.paths)
+        self.scan_tasks.return_value = TaskSnapshot({self.key: self.entry, system: self.entry})
+        engine.monitor_tick()
         request = ReviewItem(self.key, self.key, "task", "", "Modified", self.entry.fingerprint, False)
         guarded = ReviewItem(system, system, "task", "", "Modified", self.entry.fingerprint, False)
         self.assertEqual(engine.delete_base_task(guarded).state, "failed")
@@ -275,6 +277,9 @@ class EngineTests(unittest.TestCase):
             self.delete_task.return_value = result
             self.assertEqual(engine.delete_base_task(request), result)
             self.assertEqual(self.store.load_baselines()[2], hashes)
+        self.monotonic.return_value = 10
+        self.scan_tasks.return_value = TaskSnapshot({self.key: self.entry, system: self.entry})
+        engine.monitor_tick()
         self.delete_task.return_value = TaskDeletion("deleted")
         self.assertEqual(engine.delete_base_task(request).state, "deleted")
         self.assertEqual(self.store.load_baselines()[2], {system: self.entry.fingerprint})
@@ -335,16 +340,35 @@ class EngineTests(unittest.TestCase):
 
         app = QApplication.instance() or QApplication(["tests", "-platform", "offscreen"])
         system, edge, other = "\\Microsoft\\Windows\\Test", "\\MicrosoftEdgeUpdateTask", self.key
-        self.store.save_task_baseline({system: "s", edge: "e", other: "o"}, migrate=True)
+        self.store.save_task_baseline({system: "s", other: "o", "\\Absent": "old"}, migrate=True)
+        entries = {system: TaskEntry("system.exe", "s", "MonitorTasksWindows"),
+                   other: TaskEntry("other.exe", "o", "MonitorTasksThirdParty")}
+        self.scan_tasks.return_value = TaskSnapshot(entries)
         engine = MonitorEngine(self.store, self.paths)
+        engine.monitor_tick()
         window = SettingsWindow(engine, self.store, self.paths, Mock(), Mock(), lambda: False)
         self.addCleanup(window.close)
         self.assertTrue(app)
         table = window.base_tasks_table
         self.assertEqual(table.horizontalHeaderItem(6).text(), "Категория")
+        self.assertEqual(table.horizontalHeader().visualIndex(6), table.horizontalHeader().visualIndex(2) + 1)
+        self.assertTrue(table.isColumnHidden(5))
+        self.assertEqual(table.rowCount(), 2)
+        self.assertEqual(window.task_status_label.text(), "Показано: 2 из 2")
+        # A newly allowed task appears even though it has no baseline row.
+        self.scan_tasks.return_value = TaskSnapshot({**entries, edge: TaskEntry("edge.exe", "e", "MonitorTasksMicrosoft")})
+        self.monotonic.return_value = 10
+        item, = engine.monitor_tick()
+        engine.commit_review([item])
+        window._refresh_task_status()
         self.assertEqual(table.rowCount(), 3)
+        table.setCurrentItem(table.item(0, 4))
+        window.base_tasks_information.setText("old selection")
         window.task_category_filter.setCurrentIndex(window.task_category_filter.findData("MonitorTasksMicrosoft"))
         self.assertEqual(table.rowCount(), 1)
+        self.assertEqual(window.task_status_label.text(), "Показано: 1 из 3")
+        self.assertFalse(table.selectedItems())
+        self.assertNotEqual(window.base_tasks_information.text(), "old selection")
         self.assertEqual(table.item(0, 4).text(), edge)
         table.item(0, 0).setCheckState(Qt.CheckState.Checked)
         window.remove_checked_base_tasks()
@@ -362,4 +386,42 @@ class EngineTests(unittest.TestCase):
         self.delete_task.return_value = TaskDeletion("deleted")
         window.confirm_remove_base_tasks()
         self.assertEqual(table.rowCount(), 0)
+        self.delete_task.assert_called_with(edge, "e", system_confirmed=False)
         self.assertNotIn(edge, self.store.load_baselines()[2])
+        self.assertEqual(window.task_status_label.text(), "Показано: 0 из 2")
+        self.scan_tasks.return_value = TaskSnapshot({system: entries[system]}, ("partial",))
+        self.monotonic.return_value = 20
+        engine.monitor_tick()
+        window._refresh_task_status()
+        self.assertIn("Неполный снимок. Показано: 0 из 1 полученных", window.task_status_label.text())
+        window.task_category_filter.setCurrentIndex(0)
+        self.assertEqual(table.rowCount(), 1)
+        self.assertEqual(table.item(0, 4).text(), system)
+
+    def test_review_and_log_show_only_changed_xml_fields(self):
+        from task_scanner import _entry
+
+        def entry(args="/c exit 0", trigger="LogonTrigger", enabled=True):
+            definition = xml(argument=args, trigger=trigger).replace(
+                "<Hidden>true</Hidden>", f"<Hidden>true</Hidden><Enabled>{str(enabled).lower()}</Enabled>"
+            )
+            return _entry(SimpleNamespace(Xml=definition, Enabled=enabled), self.key)
+
+        original = entry()
+        for changed, expected in (
+            (entry(enabled=False), "Состояние: включено → отключено"),
+            (entry(args="/c exit 1"), "Аргументы: /c exit 0 → /c exit 1"),
+            (entry(trigger="BootTrigger"), "Триггер: при входе → при запуске системы"),
+        ):
+            with self.subTest(expected=expected):
+                self.store.save_task_baseline({self.key: original.fingerprint}, migrate=True, details={})
+                self.scan_tasks.return_value = TaskSnapshot({self.key: changed})
+                engine = MonitorEngine(self.store, self.paths)
+                engine._save_task_details(engine.base_tasks, {self.key: {original.fingerprint: original.fields}})
+                engine.reload_all()
+                item, = engine.monitor_tick()
+                self.assertNotEqual(original.fingerprint, changed.fingerprint)
+                self.assertEqual(item.task_changes, expected)
+                line = next(line for line in reversed(self.paths.log.read_text(encoding="utf-8").splitlines())
+                            if "DETECT_MODIFIED" in line)
+                self.assertEqual(line.split(" | ")[4], expected)

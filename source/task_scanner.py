@@ -16,6 +16,12 @@ TASK_CATEGORIES = {
     "MonitorTasksThirdParty": "Сторонние",
 }
 TASK_FIELDS = ("Команда", "Состояние", "Триггер", "Параметры запуска")
+TRIGGER_LABELS = {
+    "LogonTrigger": "при входе", "BootTrigger": "при запуске системы",
+    "TimeTrigger": "по времени", "CalendarTrigger": "по расписанию",
+    "IdleTrigger": "при простое", "EventTrigger": "по событию",
+    "RegistrationTrigger": "при регистрации", "SessionStateChangeTrigger": "при изменении сеанса",
+}
 
 
 @dataclass(frozen=True)
@@ -23,7 +29,7 @@ class TaskEntry:
     command: str
     fingerprint: str
     category: str = "MonitorTasksThirdParty"
-    fields: tuple[str, ...] = ()
+    fields: tuple[str, ...] | dict[str, str] = ()
 
 
 @dataclass(frozen=True)
@@ -103,21 +109,20 @@ def _path_parts(path: str) -> tuple[str, str]:
     return parent or "\\", name
 
 
-def _summary(section: ET.Element | None) -> str:
-    if section is None:
-        return "—"
-    parts: list[str] = []
-
-    def visit(node: ET.Element, prefix: str = "") -> None:
-        name = prefix + node.tag.rsplit("}", 1)[-1]
-        parts.extend(f"{name}@{key}={value}" for key, value in sorted(node.attrib.items()))
-        if not len(node):
-            parts.append(f"{name}={node.text}" if node.text else name)
-        for child in node:
-            visit(child, name + "/")
-
-    visit(section)
-    return "; ".join(parts) or "—"
+def _record_fields(fields: dict[str, str], parent: ET.Element | None, prefix: str, *, skip=()) -> None:
+    if parent is None:
+        return
+    counts: dict[str, int] = {}
+    for node in parent:
+        name = node.tag.rsplit("}", 1)[-1]
+        if name in skip:
+            continue
+        counts[name] = counts.get(name, 0) + 1
+        label = f"{prefix}{name}" + (f" [{counts[name]}]" if counts[name] > 1 else "")
+        if len(node):
+            _record_fields(fields, node, f"{label} / ")
+        else:
+            fields[label] = node.text or "задано"
 
 
 def _entry(task, path: str) -> TaskEntry:
@@ -127,17 +132,19 @@ def _entry(task, path: str) -> TaskEntry:
         raise ValueError("Invalid task XML")
 
     display = []
-    commands = []
-    launch = []
-    for action in actions:
+    fields: dict[str, str] = {}
+    for index, action in enumerate(actions, 1):
+        suffix = "" if index == 1 else f" (действие {index})"
         kind = action.tag.rsplit("}", 1)[-1]
         if kind == "Exec":
             command = action.findtext(_qualified("Command"), "")
             arguments = action.findtext(_qualified("Arguments"), "")
             directory = action.findtext(_qualified("WorkingDirectory"), "")
-            commands.append(command or kind)
-            if arguments or directory:
-                launch.append(f"{len(commands)}. Аргументы: {arguments or '—'}; рабочая папка: {directory or '—'}")
+            fields["Команда" + suffix] = command or kind
+            if arguments:
+                fields["Аргументы" + suffix] = arguments
+            if directory:
+                fields["Рабочая папка" + suffix] = directory
             text = " ".join(part for part in (command, arguments) if part)
             if directory:
                 text += f" (Рабочая папка: {directory})"
@@ -145,7 +152,7 @@ def _entry(task, path: str) -> TaskEntry:
         else:
             identifier = action.findtext(_qualified("ClassId")) or action.get("id")
             display.append(f"{kind}: {identifier}" if identifier else kind)
-            commands.append(display[-1])
+            fields["Команда" + suffix] = display[-1]
 
     definition = ET.Element("Definition")
     for name in ("Actions", "Triggers", "Principals", "Settings"):
@@ -162,11 +169,19 @@ def _entry(task, path: str) -> TaskEntry:
     enabled = int(bool(task.Enabled))
     # Keep COM-1 fingerprints: only definition sections and Enabled, never runtime properties.
     author = root.findtext(f"{_qualified('RegistrationInfo')}/{_qualified('Author')}", "")
-    launch.extend(_summary(root.find(_qualified(name))) for name in ("Principals", "Settings"))
+    fields["Состояние"] = "включено" if enabled else "отключено"
+    triggers = root.find(_qualified("Triggers"))
+    if triggers is not None:
+        for index, trigger in enumerate(triggers, 1):
+            label = "Триггер" if index == 1 else f"Триггер {index}"
+            kind = trigger.tag.rsplit("}", 1)[-1]
+            fields[label] = TRIGGER_LABELS.get(kind, kind)
+            _record_fields(fields, trigger, f"{label} / ")
+    _record_fields(fields, root.find(_qualified("Principals")), "Учётная запись / ")
+    _record_fields(fields, root.find(_qualified("Settings")), "Параметр / ", skip=("Enabled",))
     return TaskEntry(
         "; ".join(display), stable_hash(f"{path}|{enabled}|{xml}"), task_category(path, author),
-        ("; ".join(commands) or "—", "включено" if enabled else "отключено",
-         _summary(root.find(_qualified("Triggers"))), "; ".join(launch)),
+        fields,
     )
 
 

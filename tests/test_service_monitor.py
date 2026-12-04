@@ -280,6 +280,7 @@ class MonitorTests(TestCase):
         submit = Mock()
         window = SettingsWindow(engine, self.store, self.paths, Mock(), Mock(), lambda: False, submit)
         self.addCleanup(window.close)
+        submit.reset_mock()  # Ignore the initial read of the logon task state.
         entry = replace(self.base, category="MonitorServicesWindows")
         menu = window._service_menu(entry, {"start", "disabled"})
         actions = {a.text(): a for a in menu.actions()}

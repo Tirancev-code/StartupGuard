@@ -6,7 +6,7 @@ except ImportError:
     BUILD_DATE = "Сборка для разработки"
 
 APP_NAME = "StartupGuard"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 APP_AUTHOR = "sl23"
 APP_COMPANY = "sl23"
 APP_FILE_DESCRIPTION = "StartupGuard"

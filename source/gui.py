@@ -93,6 +93,7 @@ LOG_EVENT_LABELS = {
     "SERVICE_DISABLE": "Отключение запуска службы",
     "SERVICE_ACTION": "Управление службой",
     "SERVICE_PROBE": "Проверка доступности управления службой",
+    "LOGON_TASK": "Автозапуск StartupGuard",
 }
 LOG_STATUS_LABELS = {
     "NEW_ITEM": "Новая запись",
@@ -144,10 +145,10 @@ def _confirm_service(parent: QWidget | None, title: str, message: str, name: str
     return dialog.exec() == QMessageBox.StandardButton.Yes
 
 
-def _service_error(parent, message: str) -> None:
+def _service_error(parent, message: str, *, title: str = "Управление службами") -> None:
     dialog = QMessageBox(parent)
     dialog.setIcon(QMessageBox.Icon.Warning)
-    dialog.setWindowTitle("Управление службами")
+    dialog.setWindowTitle(title)
     dialog.setTextFormat(Qt.TextFormat.PlainText)
     dialog.setText(message)
     dialog.exec()
@@ -700,6 +701,7 @@ class SettingsWindow(QDialog):
         self.is_monitoring_paused = is_monitoring_paused
         self.submit_service_work = submit_service_work
         self.service_work_pending = False
+        self.logon_work_pending = False
         self.service_window_alive = True
         self.destroyed.connect(lambda: setattr(self, "service_window_alive", False))
 
@@ -730,6 +732,7 @@ class SettingsWindow(QDialog):
         self._build_services_tab(tabs)
         self._build_log_tab(tabs)
         self._build_about_tab(tabs)
+        self.refresh_logon_task()
 
         self.log_file_signature = (
             self._log_file_signature()
@@ -949,6 +952,20 @@ class SettingsWindow(QDialog):
 
         row += 1
 
+        self.logon_checkbox = QCheckBox("Запускать StartupGuard при входе в Windows")
+        self.logon_checkbox.setEnabled(False)
+        self.logon_checkbox.clicked.connect(self.refresh_logon_task)
+        self.logon_message = QLabel("Проверка задания…")
+        self.logon_message.setTextFormat(Qt.TextFormat.PlainText)
+        self.logon_message.setWordWrap(True)
+        self.logon_repair = QPushButton("Обновить путь")
+        self.logon_repair.hide()
+        self.logon_repair.clicked.connect(lambda: self.refresh_logon_task(True))
+        layout.addWidget(self.logon_checkbox, row, 0, 1, 2)
+        layout.addWidget(self.logon_message, row, 2)
+        layout.addWidget(self.logon_repair, row + 1, 0, 1, 2)
+        row += 2
+
         reset_button = QPushButton("Восстановить настройки по умолчанию")
         reset_button.clicked.connect(
             self.reset_options_to_defaults
@@ -978,6 +995,34 @@ class SettingsWindow(QDialog):
         layout.setRowStretch(row, 1)
 
         tabs.addTab(tab, "Настройки")
+
+    def refresh_logon_task(self, enabled: bool | None = None) -> None:
+        if self.submit_service_work is None or self.logon_work_pending:
+            return
+        self.logon_work_pending = True
+        self.logon_checkbox.setEnabled(False)
+        self.logon_repair.setEnabled(False)
+
+        def finished(result, error):
+            self.logon_work_pending = False
+            if not self.service_window_alive:
+                return
+            if result is not None:
+                self.logon_checkbox.setChecked(result.enabled)
+                self.logon_repair.setVisible(bool(result.old_path and result.enabled and not result.error))
+                error = error or result.error
+            self.logon_checkbox.setEnabled(not error)
+            self.logon_repair.setEnabled(not error)
+            if error:
+                self.logon_message.setText(error)
+                if enabled is not None and self.isVisible():
+                    _service_error(self, error, title="Автозапуск StartupGuard")
+            elif result.old_path and result.enabled:
+                self.logon_message.setText(f"Задание использует прежний путь: {result.old_path}")
+            else:
+                self.logon_message.setText("Изменения вступают в силу сразу. Используйте папку, защищённую от записи без прав администратора.")
+
+        self.submit_service_work(lambda: self.engine.configure_logon(enabled), finished)
 
     def _edit_interval(self, key, hint, low, high) -> None:
         self.legacy_intervals.pop(key, None)
@@ -5227,6 +5272,7 @@ class ApplicationUI:
             self.settings_window is not None
             and self.settings_window.isVisible()
         ):
+            self.settings_window.refresh_logon_task()
             self.settings_window.set_monitoring_paused(
                 self.is_monitoring_paused()
             )

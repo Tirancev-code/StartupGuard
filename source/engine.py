@@ -14,7 +14,8 @@ from typing import Dict, Iterable, List
 from config_store import ConfigStore, Paths
 from scanners import delete_registry_value, delete_task, scan_folders, scan_registry, scan_tasks
 from task_scanner import (START_BOUNDARY_TASKS, TASK_CATEGORIES, TASK_FIELDS, TRIGGER_LABELS,
-                          TaskDeletion, TaskEntry, TaskSnapshot, is_system_task, only_start_boundary_changed)
+                          TaskDeletion, TaskEntry, TaskSnapshot, is_logon_task_path, is_system_task, only_start_boundary_changed)
+from logon_task import LogonState, logon_task, read_receipt
 from service_scanner import (SERVICE_ACTIONS, SERVICE_CATEGORIES, SERVICE_FIELDS, START_MODES,
                              ServiceEntry, ServiceSnapshot, perform_action, probe_actions, scan_services)
 
@@ -276,6 +277,7 @@ class MonitorEngine:
             if scan_startup:
                 self.last_startup_scan = monotonic()
             current_tasks = self._current_tasks()
+            own_task_baseline = self._logon_task_baseline() if any(map(is_logon_task_path, current_tasks)) else {}
 
             items: List[ReviewItem] = []
             for key, item_hash in current_files.items():
@@ -292,11 +294,13 @@ class MonitorEngine:
                 else:
                     if self._ignore_task_start_boundary(name, entry):
                         continue
-                    changes = self._task_changes(name, entry, self.denied.get(name) or self.allowed.get(name) or self.base_tasks.get(name))
+                    baseline = (own_task_baseline if is_logon_task_path(name)
+                                else self.base_tasks if self.task_baseline_current else {})
+                    changes = self._task_changes(name, entry, self.denied.get(name) or self.allowed.get(name) or baseline.get(name))
                     previous_count = len(items)
                     self._process_item(
                         items, name, name, "task", entry.command, entry.fingerprint,
-                        self.base_tasks if self.task_baseline_current else {},
+                        baseline,
                         task_auto_delete=(self.task_snapshot is not None and not self.task_snapshot.errors),
                         task_changes=changes,
                     )
@@ -505,7 +509,7 @@ class MonitorEngine:
                 self.task_dismissed = {path: fingerprint for path, fingerprint in self.task_dismissed.items()
                                        if path in snapshot.entries and snapshot.entries[path].fingerprint == fingerprint}
                 if migration_pending or (self.task_baseline_current and not self.task_details_current):
-                    hashes = ({path: entry.fingerprint for path, entry in snapshot.entries.items()}
+                    hashes = ({path: entry.fingerprint for path, entry in snapshot.entries.items() if not is_logon_task_path(path)}
                               if migration_pending else self.base_tasks)
                     details = {
                         path: {entry.fingerprint: self._task_field_values(entry)}
@@ -550,6 +554,24 @@ class MonitorEngine:
 
     def request_task_scan(self) -> None:
         self.task_scan_requested = True
+
+    def _logon_task_baseline(self) -> dict[str, str]:
+        try:
+            receipt = read_receipt()
+        except OSError as error:
+            self.log("LOGON_TASK", "task", "StartupGuard", f"Не удалось прочитать отпечаток: {type(error).__name__}", "FAILED")
+            return {}
+        return {receipt[0]: receipt[1]} if receipt else {}
+
+    def configure_logon(self, enabled: bool | None) -> LogonState:
+        state = logon_task(enabled)
+        if enabled is not None:
+            self.request_task_scan()
+        if enabled is not None or state.error:
+            detail = {None: "Проверка", True: "Включение или обновление", False: "Отключение"}[enabled]
+            self.log("LOGON_TASK", "task", "StartupGuard", f"{detail}: {state.error or 'выполнено'}",
+                     "FAILED" if state.error else "SUCCESS")
+        return state
 
     @staticmethod
     def _task_field_values(entry: TaskEntry) -> list[str] | dict[str, str]:
@@ -846,7 +868,7 @@ class MonitorEngine:
             )
             return
 
-        allowed_rule = self._matching_decision_rule(
+        allowed_rule = "" if item_type == "task" and is_logon_task_path(key) else self._matching_decision_rule(
             self.allowed,
             key,
             display_name,

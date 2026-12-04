@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from hashlib import sha256
+import re
 from typing import Literal
 from xml.etree import ElementTree as ET
 
@@ -10,6 +12,11 @@ from scanners import stable_hash
 
 TASK_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 NOT_FOUND = {0x80070002, 0x80070003}
+LOGON_TASK_PREFIX = "StartupGuard-Logon-"
+
+
+def is_logon_task_path(path: str) -> bool:
+    return bool(re.fullmatch(r"\\" + LOGON_TASK_PREFIX + r"S-1-(?:[0-9]+-)*[0-9]+", path, re.IGNORECASE))
 TASK_CATEGORIES = {
     "MonitorTasksWindows": "Windows",
     "MonitorTasksMicrosoft": "Microsoft",
@@ -160,7 +167,8 @@ def only_start_boundary_changed(path: str, entry: TaskEntry, previous_hash: str,
 
 
 def _entry(task, path: str) -> TaskEntry:
-    root = ET.fromstring(task.Xml)
+    raw_xml = task.Xml
+    root = ET.fromstring(raw_xml)
     actions = root.find(_qualified("Actions"))
     if root.tag != _qualified("Task") or actions is None:
         raise ValueError("Invalid task XML")
@@ -213,8 +221,14 @@ def _entry(task, path: str) -> TaskEntry:
             _record_fields(fields, trigger, f"{label} / ")
     _record_fields(fields, root.find(_qualified("Principals")), "Учётная запись / ")
     _record_fields(fields, root.find(_qualified("Settings")), "Параметр / ", skip=("Enabled",))
+    # The application's own registration also monitors metadata outside the COM-1 sections.
+    if is_logon_task_path(path):
+        full_xml = ET.canonicalize(raw_xml, with_comments=True)
+        fingerprint = sha256(f"{path}|{enabled}|{full_xml}".encode("utf-8")).hexdigest()
+    else:
+        fingerprint = stable_hash(f"{path}|{enabled}|{xml}")
     return TaskEntry(
-        "; ".join(display), stable_hash(f"{path}|{enabled}|{xml}"), task_category(path, author),
+        "; ".join(display), fingerprint, task_category(path, author),
         fields, (enabled, xml) if path.casefold() in START_BOUNDARY_TASKS else None,
     )
 

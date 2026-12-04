@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QLibraryInfo, QObject, QTranslator, Signal
 from PySide6.QtGui import QAction, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
@@ -182,14 +182,14 @@ class StartupMonitorApp:
 
         menu = QMenu()
 
-        settings_action = QAction("Settings", menu)
+        settings_action = QAction("Настройки", menu)
         settings_action.triggered.connect(
             self.ui.show_settings
         )
         menu.addAction(settings_action)
 
         open_folder_action = QAction(
-            "Open App Folder",
+            "Открыть папку приложения",
             menu,
         )
         open_folder_action.triggered.connect(
@@ -200,7 +200,7 @@ class StartupMonitorApp:
         menu.addSeparator()
 
         self.pause_action = QAction(
-            "Pause Monitoring",
+            "Приостановить контроль",
             menu,
         )
         self.pause_action.triggered.connect(
@@ -210,7 +210,7 @@ class StartupMonitorApp:
 
         menu.addSeparator()
 
-        exit_action = QAction("Exit", menu)
+        exit_action = QAction("Выход", menu)
         exit_action.triggered.connect(self.shutdown)
         menu.addAction(exit_action)
 
@@ -238,14 +238,14 @@ class StartupMonitorApp:
         if self.paused_event.is_set():
             self.paused_event.clear()
             paused = False
-            action_text = "Pause Monitoring"
+            action_text = "Приостановить контроль"
             tooltip = APP_NAME
             log_detail = "monitoring_resumed"
         else:
             self.paused_event.set()
             paused = True
-            action_text = "Resume Monitoring"
-            tooltip = f"{APP_NAME} - Monitoring Paused"
+            action_text = "Возобновить контроль"
+            tooltip = f"{APP_NAME} — Контроль приостановлен"
             log_detail = "monitoring_paused"
 
         if self.pause_action is not None:
@@ -298,13 +298,13 @@ class StartupMonitorApp:
 
 def main() -> int:
     if os.name != "nt":
-        print("Startup Monitor requires Windows.")
+        print("Для работы StartupGuard требуется Windows.")
         return 1
 
     if not is_admin():
         if relaunch_as_admin():
             return 0
-        ctypes.windll.user32.MessageBoxW(None, "Administrator permission is required.", APP_NAME, 0x10)
+        ctypes.windll.user32.MessageBoxW(None, "Требуются права администратора.", APP_NAME, 0x10)
         return 1
 
     mutex_handle = acquire_single_instance_mutex()
@@ -312,7 +312,7 @@ def main() -> int:
     if mutex_handle is None:
         ctypes.windll.user32.MessageBoxW(
             None,
-            "Startup Monitor 64 is already running.",
+            "StartupGuard уже запущен.",
             APP_NAME,
             0x40,
         )
@@ -321,6 +321,12 @@ def main() -> int:
     qt_app = QApplication(sys.argv)
     qt_app.setQuitOnLastWindowClosed(False)
     qt_app.setApplicationName(APP_NAME)
+    qt_translator = QTranslator(qt_app)
+    if qt_translator.load(
+        "qtbase_ru",
+        QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath),
+    ):
+        qt_app.installTranslator(qt_translator)
 
     try:
         app = StartupMonitorApp(qt_app)
@@ -330,7 +336,7 @@ def main() -> int:
             None,
             APP_NAME,
             (
-                "Startup failed:\n\n"
+                "Не удалось запустить StartupGuard:\n\n"
                 f"{type(exc).__name__}: {exc}"
             ),
         )

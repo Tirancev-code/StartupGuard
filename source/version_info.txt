@@ -21,7 +21,7 @@ VSVersionInfo(
                         ),
                         StringStruct(
                             u'FileDescription',
-                            u'StartupMonitor64',
+                            u'StartupGuard',
                         ),
                         StringStruct(
                             u'FileVersion',
@@ -29,7 +29,7 @@ VSVersionInfo(
                         ),
                         StringStruct(
                             u'InternalName',
-                            u'StartupMonitor64',
+                            u'StartupGuard',
                         ),
                         StringStruct(
                             u'LegalCopyright',
@@ -37,11 +37,11 @@ VSVersionInfo(
                         ),
                         StringStruct(
                             u'OriginalFilename',
-                            u'StartupMonitor64.exe',
+                            u'StartupGuard.exe',
                         ),
                         StringStruct(
                             u'ProductName',
-                            u'Startup Monitor 64',
+                            u'StartupGuard',
                         ),
                         StringStruct(
                             u'ProductVersion',

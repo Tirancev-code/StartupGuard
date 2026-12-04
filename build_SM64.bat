@@ -42,7 +42,7 @@ set "VERSION_SCRIPT=%SOURCE_DIR%\make_version_info.py"
 set "VERSION_FILE=%SOURCE_DIR%\version_info.txt"
 set "BUILD_DIR=%PROJECT_DIR%build"
 set "DIST_DIR=%PROJECT_DIR%dist"
-set "APP_NAME=StartupMonitor64"
+set "APP_NAME=StartupGuard"
 set "OUTPUT_EXE=%DIST_DIR%\%APP_NAME%.exe"
 
 cd /d "%PROJECT_DIR%"
@@ -144,7 +144,7 @@ if not errorlevel 1 (
 )
 
 :app_closed
-echo StartupMonitor64.exe is closed.
+echo %APP_NAME%.exe is closed.
 
 echo Cleaning previous build files...
 if exist "%BUILD_DIR%" rmdir /s /q "%BUILD_DIR%"

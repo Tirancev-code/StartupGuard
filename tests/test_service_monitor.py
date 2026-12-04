@@ -70,7 +70,7 @@ class ScannerTests(TestCase):
         ]
         self.api.OpenService.side_effect = lambda _manager, name, _access: "handle" if name == "Example" else self.denied()
         snapshot = scan_services()
-        self.api.EnumServicesStatusEx.assert_called_once_with("manager", 48, 3)
+        self.api.EnumServicesStatusEx.assert_called_once_with("manager", 0xF0, 3)
         self.assertEqual(self.api.OpenService.call_args_list, [call("manager", "Example", 1), call("manager", "Restricted", 1)])
         self.assertEqual(snapshot.errors, ("Restricted: код Windows 5",))
         entry, = snapshot.entries.values()
@@ -81,6 +81,19 @@ class ScannerTests(TestCase):
     @staticmethod
     def denied():
         raise AccessDenied("synthetic secret")
+
+    def test_scan_resolves_missing_template_via_scm(self):
+        self.api.EnumServicesStatusEx.return_value = [
+            dict(ServiceName="Example_ab12", DisplayName="Instance", ServiceType=0xe0, CurrentState=4)
+        ]
+        self.api.OpenService.side_effect = lambda _manager, name, _access: name
+        self.api.QueryServiceConfig.side_effect = lambda handle: (0x60, *self.config[1:])
+        self.api.QueryServiceStatus.return_value = (0x60, 1, 0, 0, 0, 0, 0)
+        snapshot = scan_services()
+        self.assertEqual({e.name: e.service_type for e in snapshot.entries.values()},
+                         {"Example_ab12": 0xe0, "example": 0x60})
+        self.assertEqual(snapshot.errors, ())
+        self.api.OpenService.assert_called_with("manager", "example", 5)
 
     def test_disable_changes_only_start_type_after_confirmation_and_recheck(self):
         entry = ServiceEntry("Example", "", "MonitorServicesWindows", 2, 4, self.config[3], "LocalSystem")
@@ -161,6 +174,100 @@ class MonitorTests(TestCase):
 
     def snapshot(self, *services, errors=()):
         self.scan_services.return_value = ServiceSnapshot({entry.key: entry for entry in services}, errors)
+
+    def test_luid_requires_trusted_template_and_previous_exact_config(self):
+        template = replace(self.base, service_type=0x60)
+        old = replace(template, name="Example_ab12", service_type=0xe0)
+        new = replace(old, name="Example_cd34", state=4)
+        denied = replace(template, name="Example_eeff", service_type=0xe0)
+        self.store.save_service_baseline({template.key: template.fingerprint}, {})
+        allowed_map, denied_map = {old.key: old.fingerprint}, {denied.key: denied.fingerprint}
+        self.store.save_allowed_denied(allowed_map, denied_map)
+
+        def detect(*entries):
+            self.snapshot(*entries)
+            return {item.key for item in MonitorEngine(self.store, self.paths).monitor_tick()}
+
+        self.assertEqual(detect(template, new), set())
+        for change in (dict(command="other.exe"), dict(start_type=2), dict(delayed=True),
+                       dict(account="Other"), dict(service_type=0x20)):
+            self.assertEqual(detect(template, replace(new, **change)), {new.key})
+        self.assertEqual(detect(new), {new.key})
+        self.assertEqual(detect(replace(template, command="changed"), new), {new.key, template.key})
+        self.assertEqual(detect(template, denied), {denied.key})
+        self.assertEqual(self.store.load_allowed_denied(), (allowed_map, denied_map))
+
+    def test_first_complete_scan_saves_all_services_and_checks_luid_changes(self):
+        template = replace(self.base, service_type=0x60, category="MonitorServicesMicrosoft")
+        instance = replace(template, name="Example_ab12", service_type=0xe0)
+        ordinary = replace(self.base, name="Ordinary")
+        self.store.save_settings({"MonitorServicesMicrosoft": "0"})
+        self.snapshot(template, instance, ordinary, errors=("Partial scan",))
+        engine = MonitorEngine(self.store, self.paths)
+        engine.monitor_tick()
+        self.assertFalse(self.paths.base_services.exists())
+        self.snapshot(template, instance, ordinary)
+        self.monotonic.return_value = 60
+        self.assertEqual(engine.monitor_tick(), [])
+        baseline, details = self.store.load_service_baseline()
+        self.assertEqual(baseline, {e.key: e.fingerprint for e in (template, instance, ordinary)})
+        self.assertEqual(set(details), set(baseline))
+        self.assertTrue(self.store.service_baseline_is_ready())
+
+        self.store.save_settings({"MonitorServicesMicrosoft": "1"})
+        new = replace(instance, name="Example_cd34", state=4)
+        self.snapshot(template, new, ordinary)
+        engine = MonitorEngine(self.store, self.paths)
+        self.assertEqual(engine.monitor_tick(), [])
+        self.snapshot(template, replace(new, command="changed.exe"), ordinary)
+        self.monotonic.return_value = 120
+        self.assertEqual([item.key for item in engine.monitor_tick()], [new.key])
+        self.snapshot(template, replace(instance, command="changed.exe"), ordinary)
+        self.monotonic.return_value = 180
+        item, = engine.monitor_tick()
+        self.assertEqual(item.key, instance.key)
+        self.assertIn("Путь: example.exe /first → changed.exe", item.task_changes)
+        self.assertEqual(self.store.load_service_baseline(), (baseline, details))
+        self.assertEqual(self.store.load_allowed_denied(), ({}, {}))
+
+    def test_service_baseline_respects_setting_and_preserves_existing_entries_and_decisions(self):
+        self.store.save_settings({"PersistentBaseline": "0"})
+        self.snapshot(self.base)
+        engine = MonitorEngine(self.store, self.paths)
+        self.assertEqual([item.key for item in engine.monitor_tick()], [self.base.key])
+        self.assertFalse(self.paths.base_services.exists())
+
+        self.store.save_settings({"PersistentBaseline": "1"})
+        self.store.save_service_baseline({self.base.key: self.base.fingerprint}, {}, ready=False)
+        allowed, denied = {"allowed": "old-allow"}, {"denied": "old-deny"}
+        self.store.save_allowed_denied(allowed, denied)
+        changed = replace(self.base, command="changed.exe")
+        added = replace(self.base, name="Added")
+        self.snapshot(changed, added)
+        engine = MonitorEngine(self.store, self.paths)
+        self.assertEqual([item.key for item in engine.monitor_tick()], [self.base.key])
+        self.assertEqual(self.store.load_service_baseline()[0],
+                         {self.base.key: self.base.fingerprint, added.key: added.fingerprint})
+        self.assertEqual(self.store.load_allowed_denied(), (allowed, denied))
+
+    def test_new_and_unreadable_user_services_are_not_added_to_existing_baseline(self):
+        template = replace(self.base, service_type=0x60)
+        instance = replace(template, name="Example_ab12", service_type=0xe0)
+        ordinary = replace(self.base, name="Ordinary")
+        self.store.save_service_baseline({ordinary.key: ordinary.fingerprint}, {})
+        existing = self.paths.base_services.read_bytes()
+        self.snapshot(template, instance)
+        engine = MonitorEngine(self.store, self.paths)
+        self.assertEqual({i.key for i in engine.monitor_tick()}, {template.key, instance.key})
+        self.assertNotIn(template.key, engine.base_services)
+        self.assertEqual(self.paths.base_services.read_bytes(), existing)
+        self.scan_services.return_value = ServiceSnapshot({}, ("Access denied",), ((instance.name, "Access denied"),))
+        self.monotonic.return_value = 120
+        item, = engine.monitor_tick()
+        self.assertTrue(item.informational)
+        engine.commit_review([item])
+        self.perform_action.assert_not_called()
+        self.assertEqual(self.store.load_allowed_denied(), ({}, {}))
 
     def test_baseline_polling_changes_and_persistent_allow(self):
         self.snapshot(self.base)
@@ -280,6 +387,7 @@ class MonitorTests(TestCase):
         submit = Mock()
         window = SettingsWindow(engine, self.store, self.paths, Mock(), Mock(), lambda: False, submit)
         self.addCleanup(window.close)
+        submit.reset_mock()  # Ignore the initial read of the logon task state.
         entry = replace(self.base, category="MonitorServicesWindows")
         menu = window._service_menu(entry, {"start", "disabled"})
         actions = {a.text(): a for a in menu.actions()}
@@ -310,6 +418,6 @@ class MonitorTests(TestCase):
         self.assertEqual(window.services_table.rowCount(), 2)
         window.service_filter.setCurrentIndex(window.service_filter.findData("MonitorServicesMicrosoft"))
         self.assertEqual(window.services_table.rowCount(), 1)
-        self.assertIn("Неполный снимок. Показано: 1 из 2", window.service_status.text())
+        self.assertEqual(window.service_status.text(), "Неполный снимок. Ошибка: partial")
         self.assertEqual(window.services_table.item(0, 0).text(), "Edge")
         self.assertFalse(window.option_checks["MonitorServicesMicrosoft"].isChecked())

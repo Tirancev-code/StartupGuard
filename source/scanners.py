@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, Optional, TYPE_CHECKING
@@ -46,6 +47,31 @@ REGISTRY_TARGETS: Dict[str, RegistryTarget] = {
 
 def stable_hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()[:16].upper()
+
+
+def file_content_fingerprint(path: str) -> str | None:
+    """Content check for deferred decisions; the stored startup fingerprint is still path-based."""
+    try:
+        with Path(path).open("rb") as source:
+            return hashlib.file_digest(source, "sha256").hexdigest()
+    except FileNotFoundError:
+        return None
+
+
+def startup_shortcut_fingerprint(path: str, locations: Dict[str, str]) -> str | None:
+    shortcut = Path(path)
+    if not shortcut.is_absolute() or shortcut.suffix.casefold() not in (".lnk", ".url"):
+        raise ValueError("Из папки автозагрузки можно удалять только ярлыки .lnk и .url.")
+    if not any(enabled == "1" and Path(os.path.expandvars(folder)).resolve() == shortcut.parent
+               for folder, enabled in locations.items()):
+        raise ValueError("Ярлык не находится в контролируемой папке автозагрузки.")
+    try:
+        info = shortcut.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("Удаление ссылок файловой системы и точек повторной обработки запрещено.")
+    return file_content_fingerprint(path)
 
 
 def scan_folders(locations: Dict[str, str]) -> Dict[str, str]:
@@ -202,6 +228,36 @@ def delete_registry_value(key_spec: str) -> bool:
         except (FileNotFoundError, PermissionError, OSError):
             continue
     return False
+
+
+def verify_deferred_registry_value(key_spec: str, expected: str, *, delete: bool = False,
+                                   first_open_view: bool = False) -> str | None:
+    """Return the live fingerprint, or None if absent. Delete only the value just checked."""
+    path, _, value_name = key_spec.rpartition("|")
+    hive_name, _, subkey = path.partition("\\")
+    if winreg is None or hive_name not in ("HKCU", "HKLM") or not subkey:
+        raise OSError("Invalid registry key")
+    access = winreg.KEY_QUERY_VALUE | (winreg.KEY_SET_VALUE if delete else 0)
+    for view in _registry_views():
+        try:
+            key = winreg.OpenKey(_hive(hive_name), subkey, 0, access | view)
+        except FileNotFoundError:
+            continue
+        with key:
+            try:
+                data, _kind = winreg.QueryValueEx(key, value_name)
+            except FileNotFoundError:
+                if first_open_view:
+                    return None
+                continue
+            current = stable_hash(f"{key_spec}|{data}")
+            if delete and current == expected:
+                try:
+                    winreg.DeleteValue(key, value_name)
+                except FileNotFoundError:
+                    return None
+            return current
+    return None
 
 
 def delete_task(path: str, fingerprint: str, *, system_confirmed: bool = False) -> TaskDeletion:

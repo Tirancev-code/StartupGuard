@@ -224,6 +224,27 @@ class ConfigStore:
     def save_startup_baseline(self, folders: Dict[str, str], registry: Dict[str, str]) -> None:
         self._write_sections(self.paths.base_startup, {"Folders": folders, "Registry": registry})
 
+    def save_startup_removal(self, folders, registry, allowed, denied) -> None:
+        """Keep the old lists if one of the individually atomic replacements fails."""
+        changes = ((self.paths.base_startup, {"Folders": folders, "Registry": registry}),
+                   (self.paths.allowed, {"Allowed": allowed}), (self.paths.denied, {"Denied": denied}))
+        originals = {path: self._read(path) for path, _sections in changes}
+        written = []
+        try:
+            for path, sections in changes:
+                self._write_sections(path, sections)
+                written.append(path)
+        except OSError:
+            rollback_failed = False
+            for path in reversed(written):
+                try:
+                    self._write(path, originals[path])
+                except OSError:
+                    rollback_failed = True
+            if rollback_failed:
+                raise OSError("Не удалось восстановить исходные списки.") from None
+            raise
+
     def task_baseline_is_current(self) -> bool:
         return self._read(self.paths.base_tasks).get("Schema", "Version", fallback="") == "COM-1"
 

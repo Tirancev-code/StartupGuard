@@ -418,7 +418,7 @@ class EngineTests(unittest.TestCase):
 
     def test_tab_filters_and_cancel_do_not_delete(self):
         from PySide6.QtCore import Qt
-        from PySide6.QtWidgets import QApplication
+        from PySide6.QtWidgets import QApplication, QLabel
         from gui import SettingsWindow
 
         app = QApplication.instance() or QApplication(["tests", "-platform", "offscreen"])
@@ -433,11 +433,16 @@ class EngineTests(unittest.TestCase):
         self.addCleanup(window.close)
         self.assertTrue(app)
         table = window.base_tasks_table
+        tab = table.parentWidget()
+
+        def counts():
+            return [label.text() for label in tab.findChildren(QLabel) if "Показано:" in label.text()]
+
         self.assertEqual(table.horizontalHeaderItem(6).text(), "Категория")
         self.assertEqual(table.horizontalHeader().visualIndex(6), table.horizontalHeader().visualIndex(2) + 1)
         self.assertTrue(table.isColumnHidden(5))
         self.assertEqual(table.rowCount(), 2)
-        self.assertEqual(window.task_status_label.text(), "Показано: 2 из 2")
+        self.assertEqual(counts(), ["Показано: 2 из 2"])
         # A newly allowed task appears even though it has no baseline row.
         self.scan_tasks.return_value = TaskSnapshot({**entries, edge: TaskEntry("edge.exe", "e", "MonitorTasksMicrosoft")})
         self.monotonic.return_value = 10
@@ -449,7 +454,7 @@ class EngineTests(unittest.TestCase):
         window.base_tasks_information.setText("old selection")
         window.task_category_filter.setCurrentIndex(window.task_category_filter.findData("MonitorTasksMicrosoft"))
         self.assertEqual(table.rowCount(), 1)
-        self.assertEqual(window.task_status_label.text(), "Показано: 1 из 3")
+        self.assertEqual(counts(), ["Показано: 1 из 3"])
         self.assertFalse(table.selectedItems())
         self.assertNotEqual(window.base_tasks_information.text(), "old selection")
         self.assertEqual(table.item(0, 4).text(), edge)
@@ -476,12 +481,13 @@ class EngineTests(unittest.TestCase):
         self.assertNotIn(edge, self.store.load_baselines()[2])
         self.assertNotIn(edge, window.allowed)
         self.assertEqual(window.denied[edge], "e")
-        self.assertEqual(window.task_status_label.text(), "Показано: 0 из 2")
+        self.assertEqual(counts(), ["Показано: 0 из 2"])
         self.scan_tasks.return_value = TaskSnapshot({system: entries[system]}, ("partial",))
         self.monotonic.return_value = 20
         engine.monitor_tick()
         window._refresh_task_status()
-        self.assertIn("Неполный снимок. Показано: 0 из 1 полученных", window.task_status_label.text())
+        self.assertEqual(window.task_status_label.text(), "Ошибка проверки задач: partial. Неполный снимок.")
+        self.assertEqual(counts(), ["Показано: 0 из 1"])
         window.task_category_filter.setCurrentIndex(0)
         self.assertEqual(table.rowCount(), 1)
         self.assertEqual(table.item(0, 4).text(), system)

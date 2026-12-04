@@ -3,25 +3,30 @@ from __future__ import annotations
 import configparser
 import os
 import ntpath
+import re
 import subprocess
 import winreg
 from datetime import date
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-from PySide6.QtCore import QEvent, QItemSelectionModel, QTimer, Qt
+from PySide6.QtCore import QEvent, QItemSelectionModel, QRect, QTimer, Qt
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
     QIcon,
     QIntValidator,
+    QKeySequence,
+    QPainter,
     QPalette,
+    QPen,
+    QShortcut,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QButtonGroup,
-    QCheckBox,
+    QCheckBox as QtCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -35,6 +40,10 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QRadioButton,
+    QStyle,
+    QStyleOptionButton,
+    QStyleOptionViewItem,
+    QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -70,6 +79,7 @@ REVIEW_STATUS_LABELS = {
     "Denied item reappeared": "Запрещённая запись появилась снова",
     "Denied item recreated": "Запрещённая запись создана заново",
     "Denied rule matched": "Подходит под запрещающее правило",
+    "Unverified": "Не удалось проверить",
 }
 LOG_EVENT_LABELS = {
     "DETECT_NEW": "Новая запись",
@@ -93,6 +103,7 @@ LOG_EVENT_LABELS = {
     "SERVICE_DISABLE": "Отключение запуска службы",
     "SERVICE_ACTION": "Управление службой",
     "SERVICE_PROBE": "Проверка доступности управления службой",
+    "LOGON_TASK": "Автозапуск StartupGuard",
 }
 LOG_STATUS_LABELS = {
     "NEW_ITEM": "Новая запись",
@@ -127,7 +138,7 @@ from engine import (
     RULE_TASK_PREFIX,
     RULE_VALUE,
 )
-from scanners import REGISTRY_TARGETS
+from scanners import REGISTRY_TARGETS, startup_shortcut_fingerprint
 from task_scanner import TASK_CATEGORIES, is_system_task
 from service_scanner import (SERVICE_ACTIONS, SERVICE_CATEGORIES, SERVICE_PREFIX, START_MODES,
                              STATES, ServiceEntry, executable_path)
@@ -144,10 +155,10 @@ def _confirm_service(parent: QWidget | None, title: str, message: str, name: str
     return dialog.exec() == QMessageBox.StandardButton.Yes
 
 
-def _service_error(parent, message: str) -> None:
+def _service_error(parent, message: str, *, title: str = "Управление службами") -> None:
     dialog = QMessageBox(parent)
     dialog.setIcon(QMessageBox.Icon.Warning)
-    dialog.setWindowTitle("Управление службами")
+    dialog.setWindowTitle(title)
     dialog.setTextFormat(Qt.TextFormat.PlainText)
     dialog.setText(message)
     dialog.exec()
@@ -262,6 +273,10 @@ def apply_theme(
         application._startup_monitor_system_style = application.style().name()
 
     theme = theme_name.strip().lower()
+    application._startup_monitor_dark_search = theme == "dark"
+    for widget in application.allWidgets():
+        if isinstance(widget, SearchField):
+            widget.set_dark_placeholder(application._startup_monitor_dark_search)
     if theme not in ("light", "dark"):
         original_style = application._startup_monitor_system_style
         if application.style().name() != original_style:
@@ -391,6 +406,83 @@ def item_type_colour(
     )
 
 
+def _checkbox_rect(area):
+    return QRect(area.x() + (area.width() - 16) // 2, area.y() + (area.height() - 16) // 2, 16, 16)
+
+
+def _paint_checkbox(painter, rect, state, palette, enabled=True):
+    dark = palette.color(QPalette.ColorRole.Window).lightness() < 128
+    ink, face = (QColor("#f0f0f0"), QColor("#232323")) if dark else (QColor("#202020"), QColor("#ffffff"))
+    if not enabled:
+        ink = QColor("#acacac" if dark else "#656565")
+    painter.save()
+    # A two-tone edge stays visible on both normal and selected row backgrounds.
+    painter.fillRect(rect, face)
+    painter.fillRect(rect.adjusted(1, 1, -1, -1), ink)
+    painter.fillRect(rect.adjusted(2, 2, -2, -2), face)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(QPen(ink, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    x, y = rect.x(), rect.y()
+    if state == Qt.CheckState.Checked:
+        painter.drawLine(x + 4, y + 8, x + 7, y + 11)
+        painter.drawLine(x + 7, y + 11, x + 12, y + 5)
+    elif state == Qt.CheckState.PartiallyChecked:
+        painter.drawLine(x + 4, y + 8, x + 11, y + 8)
+    painter.restore()
+
+
+class QCheckBox(QtCheckBox):
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.setStyleSheet("QCheckBox::indicator { width: 16px; height: 16px; background: transparent; }")
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        area = self.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, option, self)
+        painter = QPainter(self)
+        _paint_checkbox(painter, _checkbox_rect(area), self.checkState(), option.palette, self.isEnabled())
+        painter.end()
+
+
+class SearchField(QLineEdit):
+    def set_dark_placeholder(self, dark: bool) -> None:
+        palette = QPalette()
+        if dark:
+            palette.setColor(QPalette.ColorRole.PlaceholderText, QColor("#A0A0A0"))
+        self.setPalette(palette)
+
+
+class CheckboxDelegate(QStyledItemDelegate):
+    def paint(self, painter, option, index):
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        has_check = bool(opt.features & QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator)
+        opt.features &= ~QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
+        style = opt.widget.style() if opt.widget else QApplication.style()
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+        if has_check:
+            _paint_checkbox(painter, _checkbox_rect(opt.rect), opt.checkState, opt.palette,
+                            bool(opt.state & QStyle.StateFlag.State_Enabled))
+
+    def editorEvent(self, event, model, option, index):
+        role = Qt.ItemDataRole.CheckStateRole
+        state = index.data(role)
+        required = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
+        if state is None or index.flags() & required != required:
+            return super().editorEvent(event, model, option, index)
+        if event.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick):
+            if event.button() != Qt.MouseButton.LeftButton or not _checkbox_rect(option.rect).contains(event.position().toPoint()):
+                return False
+            if event.type() != QEvent.Type.MouseButtonRelease:
+                return True
+        elif event.type() != QEvent.Type.KeyPress or event.key() not in (Qt.Key.Key_Space, Qt.Key.Key_Select):
+            return False
+        target = Qt.CheckState.Unchecked if state == Qt.CheckState.Checked.value else Qt.CheckState.Checked
+        return model.setData(index, target.value, role)
+
+
 def _capture_table_sort_state(
     table: QTableWidget,
 ):
@@ -409,16 +501,12 @@ def _restore_table_sort_state(
     sort_column: int,
     sort_order,
 ) -> None:
-    if not sorting_enabled:
-        return
-
-    table.setSortingEnabled(True)
-
-    if sort_column >= 0:
-        table.sortItems(
-            sort_column,
-            sort_order,
-        )
+    if sorting_enabled:
+        table.setSortingEnabled(True)
+        if sort_column >= 0:
+            table.sortItems(sort_column, sort_order)
+    if hasattr(table, "search_apply"):
+        table.search_apply()
 
 
 class ReviewDialog(QDialog):
@@ -464,6 +552,7 @@ class ReviewDialog(QDialog):
         layout.addWidget(instructions)
 
         self.table = QTableWidget(len(items), 5)
+        self.table.setItemDelegate(CheckboxDelegate(self.table))
         self.table.setHorizontalHeaderLabels(
             ["Разрешить", "Имя", "Тип", "Статус", "Путь или команда"]
         )
@@ -475,8 +564,11 @@ class ReviewDialog(QDialog):
 
         for row, item in enumerate(items):
             allow_cell = QTableWidgetItem()
-            allow_cell.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsSelectable)
-            allow_cell.setCheckState(Qt.CheckState.Checked if item.allowed else Qt.CheckState.Unchecked)
+            flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+            if not item.informational:
+                flags |= Qt.ItemFlag.ItemIsUserCheckable
+                allow_cell.setCheckState(Qt.CheckState.Checked if item.allowed else Qt.CheckState.Unchecked)
+            allow_cell.setFlags(flags)
             self.table.setItem(row, 0, allow_cell)
             self.allow_cells.append(allow_cell)
             self.table.setItem(row, 1, QTableWidgetItem(item.display_name))
@@ -550,14 +642,14 @@ class ReviewDialog(QDialog):
         for row in range(self.table.rowCount()):
             cell = self.table.item(row, 0)
 
-            if cell is not None:
+            if cell is not None and cell.flags() & Qt.ItemFlag.ItemIsUserCheckable:
                 cell.setCheckState(Qt.CheckState.Checked)
 
     def select_no_items(self) -> None:
         for row in range(self.table.rowCount()):
             cell = self.table.item(row, 0)
 
-            if cell is not None:
+            if cell is not None and cell.flags() & Qt.ItemFlag.ItemIsUserCheckable:
                 cell.setCheckState(Qt.CheckState.Unchecked)
 
     def export_report(self) -> None:
@@ -700,6 +792,7 @@ class SettingsWindow(QDialog):
         self.is_monitoring_paused = is_monitoring_paused
         self.submit_service_work = submit_service_work
         self.service_work_pending = False
+        self.logon_work_pending = False
         self.service_window_alive = True
         self.destroyed.connect(lambda: setattr(self, "service_window_alive", False))
 
@@ -719,6 +812,11 @@ class SettingsWindow(QDialog):
 
         main_layout = QVBoxLayout(self)
         tabs = QTabWidget()
+        self.tab_searches = {}
+        self.task_filter_revision = 0
+        self.log_delete_dialog = None
+        self.search_shortcut = QShortcut(QKeySequence.StandardKey.Find, self)
+        self.search_shortcut.activated.connect(lambda: self._focus_search(tabs.currentWidget()))
         main_layout.addWidget(tabs)
 
         self._build_options(tabs)
@@ -730,6 +828,7 @@ class SettingsWindow(QDialog):
         self._build_services_tab(tabs)
         self._build_log_tab(tabs)
         self._build_about_tab(tabs)
+        self.refresh_logon_task()
 
         self.log_file_signature = (
             self._log_file_signature()
@@ -949,6 +1048,20 @@ class SettingsWindow(QDialog):
 
         row += 1
 
+        self.logon_checkbox = QCheckBox("Запускать StartupGuard при входе в Windows")
+        self.logon_checkbox.setEnabled(False)
+        self.logon_checkbox.clicked.connect(self.refresh_logon_task)
+        self.logon_message = QLabel("Проверка задания…")
+        self.logon_message.setTextFormat(Qt.TextFormat.PlainText)
+        self.logon_message.setWordWrap(True)
+        self.logon_repair = QPushButton("Обновить путь")
+        self.logon_repair.hide()
+        self.logon_repair.clicked.connect(lambda: self.refresh_logon_task(True))
+        layout.addWidget(self.logon_checkbox, row, 0, 1, 2)
+        layout.addWidget(self.logon_message, row, 2)
+        layout.addWidget(self.logon_repair, row + 1, 0, 1, 2)
+        row += 2
+
         reset_button = QPushButton("Восстановить настройки по умолчанию")
         reset_button.clicked.connect(
             self.reset_options_to_defaults
@@ -978,6 +1091,37 @@ class SettingsWindow(QDialog):
         layout.setRowStretch(row, 1)
 
         tabs.addTab(tab, "Настройки")
+
+    def refresh_logon_task(self, enabled: bool | None = None) -> None:
+        if self.submit_service_work is None or self.logon_work_pending:
+            return
+        self.logon_work_pending = True
+        self.logon_checkbox.setEnabled(False)
+        self.logon_repair.setEnabled(False)
+
+        def finished(result, error):
+            self.logon_work_pending = False
+            if not self.service_window_alive:
+                return
+            if result is not None:
+                self.logon_checkbox.setChecked(result.enabled)
+                self.logon_repair.setVisible(bool((result.old_path or result.update_needed) and result.enabled and not result.error))
+                self.logon_repair.setText("Обновить путь" if result.old_path else "Обновить задание")
+                error = error or result.error
+            self.logon_checkbox.setEnabled(not error)
+            self.logon_repair.setEnabled(not error)
+            if error:
+                self.logon_message.setText(error)
+                if enabled is not None and self.isVisible():
+                    _service_error(self, error, title="Автозапуск StartupGuard")
+            elif result.old_path and result.enabled:
+                self.logon_message.setText(f"Задание использует прежний путь: {result.old_path}")
+            elif result.update_needed and result.enabled:
+                self.logon_message.setText("Обновите задание для запуска с проверками в трее.")
+            else:
+                self.logon_message.setText("Изменения вступают в силу сразу. Используйте папку, защищённую от записи без прав администратора.")
+
+        self.submit_service_work(lambda: self.engine.configure_logon(enabled), finished)
 
     def _edit_interval(self, key, hint, low, high) -> None:
         self.legacy_intervals.pop(key, None)
@@ -1043,6 +1187,7 @@ class SettingsWindow(QDialog):
         self,
         table: QTableWidget,
     ) -> None:
+        table.setItemDelegate(CheckboxDelegate(table))
         table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows
         )
@@ -1058,6 +1203,80 @@ class SettingsWindow(QDialog):
         )
         table.viewport().installEventFilter(self)
 
+    def _focus_search(self, tab) -> None:
+        if (field := self.tab_searches.get(tab)) is not None:
+            field.setFocus(Qt.FocusReason.ShortcutFocusReason)
+            field.selectAll()
+
+    def _add_table_search(self, tab, table, columns, cancel=lambda: None, total=None) -> None:
+        controls = QHBoxLayout()
+        field = SearchField(tab)
+        field.set_dark_placeholder(getattr(QApplication.instance(), "_startup_monitor_dark_search", False))
+        field.setPlaceholderText("Поиск...")
+        field.setAccessibleName("Поиск")
+        field.setClearButtonEnabled(True)
+        counter = QLabel(tab)
+        controls.addWidget(field, 1)
+        controls.addWidget(counter)
+        tab.layout().insertLayout(0, controls)
+        self.tab_searches[tab] = field
+        timer = QTimer(field)
+        timer.setSingleShot(True)
+        timer.setInterval(150)
+        query = ""
+        filtering = False
+
+        def apply():
+            nonlocal filtering
+            if filtering:
+                return
+            filtering = True
+            try:
+                count = 0
+                for row in range(table.rowCount()):
+                    def searchable(column):
+                        cell = table.item(row, column)
+                        text = cell.text() if cell else ""
+                        if table is self.log_table and column == 5:
+                            text = re.sub(r"\b(?:[a-fA-F0-9]{64}|[a-fA-F0-9]{16})\b", "", text)
+                        return text.casefold()
+
+                    show = not query or any(query in searchable(col) for col in columns)
+                    table.setRowHidden(row, not show)
+                    if show:
+                        count += 1
+                        continue
+                    selection = table.selectionModel()
+                    selection.select(table.model().index(row, 0), QItemSelectionModel.SelectionFlag.Deselect
+                                     | QItemSelectionModel.SelectionFlag.Rows)
+                    if table.currentRow() == row:
+                        table.setCurrentItem(None)
+                    cell = table.item(row, 0)
+                    if cell is not None and cell.flags() & Qt.ItemFlag.ItemIsUserCheckable:
+                        # Plain QTableWidgetItems also have the flag; only touch actual check cells.
+                        if cell.data(Qt.ItemDataRole.CheckStateRole) is not None:
+                            cell.setCheckState(Qt.CheckState.Unchecked)
+                counter.setText(f"Показано: {count} из {total() if total else table.rowCount()}")
+            finally:
+                filtering = False
+
+        def edited():
+            cancel()
+            self.context_selected_rows.pop(id(table), None)
+            timer.start()
+
+        def search():
+            nonlocal query
+            cancel()
+            query = field.text().casefold()
+            apply()
+
+        table.search_apply = apply
+        table.model().layoutChanged.connect(apply)
+        field.textChanged.connect(edited)
+        timer.timeout.connect(search)
+        apply()
+
     @staticmethod
     def _checked_column_values(
         table: QTableWidget,
@@ -1066,6 +1285,8 @@ class SettingsWindow(QDialog):
         values: List[str] = []
 
         for row in range(table.rowCount()):
+            if table.isRowHidden(row):
+                continue
             select_item = table.item(row, 0)
             value_item = table.item(
                 row,
@@ -1090,6 +1311,7 @@ class SettingsWindow(QDialog):
         selected_rows = {
             index.row()
             for index in table.selectionModel().selectedRows()
+            if not table.isRowHidden(index.row())
         }
 
         (
@@ -1156,6 +1378,7 @@ class SettingsWindow(QDialog):
                 selected_rows = [
                     index.row()
                     for index in table.selectionModel().selectedRows()
+                    if not table.isRowHidden(index.row())
                 ]
 
                 if (
@@ -1199,6 +1422,8 @@ class SettingsWindow(QDialog):
             )
 
             for row in rows_to_select:
+                if table.isRowHidden(row):
+                    continue
                 model_index = table.model().index(row, 0)
                 selection_model.select(
                     model_index,
@@ -1909,6 +2134,7 @@ class SettingsWindow(QDialog):
         self.allowed_table.setSortingEnabled(True)
         self.pending_allowed_removals: List[str] = []
 
+        self._add_table_search(tab, self.allowed_table, (2, 3), self.cancel_remove_allowed)
         tabs.addTab(tab, "Разрешённые")
 
     @staticmethod
@@ -2487,6 +2713,7 @@ class SettingsWindow(QDialog):
         self.denied_table.setSortingEnabled(True)
         self.pending_denied_removals: List[str] = []
 
+        self._add_table_search(tab, self.denied_table, (2, 3), self.cancel_remove_denied)
         tabs.addTab(tab, "Запрещённые")
 
     def _populate_denied_table(self) -> None:
@@ -2656,12 +2883,12 @@ class SettingsWindow(QDialog):
             self.confirm_remove_base_startup,
             self.cancel_remove_base_startup,
         )
+        self.base_startup_confirmation_label.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.base_startup_confirmation)
 
-        self.pending_base_startup_removals: List[
-            tuple[str, str]
-        ] = []
+        self.pending_base_startup_removals: list[tuple[str, str, str, str | None]] = []
 
+        self._add_table_search(tab, self.base_startup_table, (2, 3, 4), self.cancel_remove_base_startup)
         tabs.addTab(tab, "Автозагрузка")
 
     def _populate_base_startup_table(self) -> None:
@@ -2798,14 +3025,17 @@ class SettingsWindow(QDialog):
 
     def _checked_base_startup_items(
         self,
-    ) -> List[tuple[str, str]]:
-        items: List[tuple[str, str]] = []
+    ) -> list[tuple[str, str, str]]:
+        items = []
 
         for row in range(self.base_startup_table.rowCount()):
+            if self.base_startup_table.isRowHidden(row):
+                continue
             select_item = self.base_startup_table.item(row, 0)
             path_item = self.base_startup_table.item(row, 4)
+            fingerprint = self.base_startup_table.item(row, 5)
 
-            if select_item is None or path_item is None:
+            if select_item is None or path_item is None or fingerprint is None:
                 continue
 
             if select_item.checkState() != Qt.CheckState.Checked:
@@ -2819,6 +3049,7 @@ class SettingsWindow(QDialog):
                 (
                     path_item.text(),
                     str(source),
+                    fingerprint.text(),
                 )
             )
 
@@ -2867,61 +3098,49 @@ class SettingsWindow(QDialog):
             QMessageBox.information(
                 self,
                 "StartupGuard",
-                "Отметьте записи автозагрузки, которые нужно удалить из списка.",
+                "Отметьте записи автозагрузки, которые нужно удалить.",
             )
             return
 
-        self.pending_base_startup_removals = items
+        pending = []
+        for key, source, fingerprint in items:
+            content_hash = None
+            if source == "folder":
+                try:
+                    content_hash = startup_shortcut_fingerprint(key, self.engine.folders)
+                except (OSError, ValueError):
+                    pass  # The operation will report the error without deleting the file.
+            pending.append((key, source, fingerprint, content_hash))
+        self.pending_base_startup_removals = pending
 
         if len(items) == 1:
             self.base_startup_confirmation_label.setText(
-                "Удалить эту запись из списка "
-                "«Автозагрузка»?\n"
+                "Удалить эту запись из реестра или папки автозагрузки и перенести в «Запрещённые»?\n"
                 f"{items[0][0]}"
             )
         else:
             self.base_startup_confirmation_label.setText(
-                "Удалить отмеченные записи "
-                f"({len(items)}) из списка "
-                "«Автозагрузка»?"
+                f"Удалить отмеченные записи ({len(items)}) из реестра или папки автозагрузки "
+                "и перенести в «Запрещённые»?"
             )
 
         self.base_startup_confirmation.setVisible(True)
 
     def confirm_remove_base_startup(self) -> None:
-        items = list(
-            self.pending_base_startup_removals
-        )
-
+        visible_checked = set(self._checked_base_startup_items())
+        items = [item for item in self.pending_base_startup_removals if item[:3] in visible_checked]
+        self.cancel_remove_base_startup()
         if not items:
-            self.base_startup_confirmation.setVisible(False)
             return
-
-        for key, source in items:
-            if source == "folder":
-                self.engine.base_folders.pop(key, None)
-            elif source == "registry":
-                self.engine.base_registry.pop(key, None)
-
-        self.store.save_startup_baseline(
-            self.engine.base_folders,
-            self.engine.base_registry,
-        )
-        self.engine.reload_all(create_baselines=False)
-        self.engine.log(
-            "SETTINGS",
-            "gui",
-            "base_startup_remove",
-            f"{len(items)} item(s) removed",
-            "SUCCESS",
-        )
-
-        self.pending_base_startup_removals = []
-        self.base_startup_confirmation.setVisible(False)
-        self._reset_path_information(
-            self.base_startup_information
-        )
+        results = []
+        for key, source, fingerprint, content_hash in items:
+            error = self.engine.delete_base_startup(key, source, fingerprint, content_hash)
+            results.append(f"{key}: {error or 'удалено, перенесено в «Запрещённые»'}")
+        self.base_startup_information.setTextFormat(Qt.TextFormat.PlainText)
+        self.base_startup_information.setText("\n".join(results))
         self._populate_base_startup_table()
+        self.refresh_decision_lists()
+        self._refresh_log_if_changed()
 
     def cancel_remove_base_startup(self) -> None:
         self.pending_base_startup_removals = []
@@ -3189,6 +3408,8 @@ class SettingsWindow(QDialog):
         self.task_category_filter.currentIndexChanged.connect(self._filter_base_tasks)
         self._refresh_task_status()
 
+        self._add_table_search(tab, self.base_tasks_table, (2, 3, 4, 6), self._cancel_filtered_task_removals,
+                               total=lambda: len(self.displayed_tasks))
         tabs.addTab(tab, "Планировщик")
 
     def _populate_base_tasks_table(self) -> None:
@@ -3234,14 +3455,19 @@ class SettingsWindow(QDialog):
             sort_column,
             sort_order,
         )
-        self._show_task_count(snapshot)
+        self._show_task_diagnostics(snapshot)
 
     def _filter_base_tasks(self) -> None:
-        self.cancel_remove_base_tasks()
+        self._cancel_filtered_task_removals()
+        self.context_selected_rows.pop(id(self.base_tasks_table), None)
         self._reset_path_information(self.base_tasks_information)
         self._populate_base_tasks_table()
         self.base_tasks_table.setCurrentItem(None)
         self.base_tasks_table.clearSelection()
+
+    def _cancel_filtered_task_removals(self) -> None:
+        self.task_filter_revision += 1
+        self.cancel_remove_base_tasks()
 
     def _checked_base_task_keys(self) -> List[str]:
         return self._checked_column_values(
@@ -3286,6 +3512,7 @@ class SettingsWindow(QDialog):
         self.base_tasks_confirmation.setVisible(True)
 
     def confirm_remove_base_tasks(self) -> None:
+        revision = self.task_filter_revision
         pending = self.pending_base_task_removals.copy()
         self.cancel_remove_base_tasks()
         results = []
@@ -3296,6 +3523,8 @@ class SettingsWindow(QDialog):
             if system and not _confirm_system_task(self, item):
                 results.append(f"{key}: отменено")
                 continue
+            if revision != self.task_filter_revision:
+                break
             result = self.engine.delete_base_task(item, system_confirmed=system)
             deleted |= result.state == "deleted"
             reason = result.error or {
@@ -3582,6 +3811,7 @@ class SettingsWindow(QDialog):
         layout.addLayout(buttons)
         layout.addWidget(self.log_information)
 
+        self._add_table_search(tab, self.log_table, range(1, 7), self._cancel_log_delete)
         tabs.addTab(tab, "Журнал")
 
     def close_log_details(self) -> None:
@@ -3785,19 +4015,19 @@ class SettingsWindow(QDialog):
                 self.cancel_remove_base_tasks()
             self._populate_base_tasks_table()
         else:
-            self._show_task_count(snapshot)
+            self._show_task_diagnostics(snapshot)
 
-    def _show_task_count(self, snapshot) -> None:
-        count = f"Показано: {self.base_tasks_table.rowCount()} из {len(self.displayed_tasks)}"
+    def _show_task_diagnostics(self, snapshot) -> None:
         if self.engine.settings.get("MonitorTasks", "1") != "1":
             text = "Контроль заданий выключен"
         elif snapshot is None:
             text = "Ожидание проверки задач"
         elif snapshot.errors:
-            text = f"Ошибка проверки задач: {snapshot.errors[0]}. Неполный снимок. {count} полученных"
+            text = f"Ошибка проверки задач: {snapshot.errors[0]}. Неполный снимок."
         else:
-            text = count
+            text = ""
         self.task_status_label.setText(text)
+        self.task_status_label.setVisible(bool(text))
 
     def _build_services_tab(self, tabs: QTabWidget) -> None:
         tab = QWidget()
@@ -3841,6 +4071,8 @@ class SettingsWindow(QDialog):
         layout.addWidget(self.services_table)
         tabs.addTab(tab, "Службы")
         self._populate_services_table()
+        self._add_table_search(tab, self.services_table, range(6), total=lambda: len(
+            self.displayed_service_snapshot.entries) if self.displayed_service_snapshot is not None else 0)
 
     def _populate_services_table(self) -> None:
         snapshot = self.displayed_service_snapshot = self.engine.service_snapshot
@@ -3870,20 +4102,19 @@ class SettingsWindow(QDialog):
             return
         if not any(self.engine.settings.get(key, "1") == "1" for key in SERVICE_CATEGORIES):
             text = "Контроль служб выключен"
-            if snapshot is not None:
-                text += f". Показано: {self.services_table.rowCount()} из {len(snapshot.entries)}"
-                if snapshot.errors:
-                    text += f". Неполный снимок: {snapshot.errors[0]}"
+            if snapshot is not None and snapshot.errors:
+                text += f". Неполный снимок: {snapshot.errors[0]}"
         elif snapshot is None:
             text = "Ожидание проверки служб"
+        elif snapshot.errors:
+            text = f"Неполный снимок. Ошибка: {snapshot.errors[0]}"
+            if not self.engine.service_baseline_ready:
+                text += " Исходный список ещё не создан."
         else:
-            text = f"Показано: {self.services_table.rowCount()} из {len(snapshot.entries)}"
-            if snapshot.errors:
-                text = f"Неполный снимок. {text} полученных. Ошибка: {snapshot.errors[0]}"
-                if not self.engine.service_baseline_ready:
-                    text += " Исходный список ещё не создан."
+            text = ""
         if self.service_status.text() != text:
             self.service_status.setText(text)
+        self.service_status.setVisible(bool(text))
 
     def _service_menu_requested(self, point) -> None:
         cell = self.services_table.itemAt(point)
@@ -4168,6 +4399,10 @@ class SettingsWindow(QDialog):
             else:
                 self.log_table.scrollToBottom()
 
+    def _cancel_log_delete(self) -> None:
+        if self.log_delete_dialog is not None:
+            self.log_delete_dialog.reject()
+
     def delete_log(self) -> None:
         if not self.paths.log.exists():
             QMessageBox.information(
@@ -4178,14 +4413,15 @@ class SettingsWindow(QDialog):
             self.refresh_log_table()
             return
 
-        selected_button = QMessageBox.question(
-            self,
-            "Удалить журнал",
-            "Удалить весь журнал StartupGuard?",
-            QMessageBox.StandardButton.Yes
-            | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
+        dialog = QMessageBox(QMessageBox.Icon.Question, "Удалить журнал", "Удалить весь журнал StartupGuard?",
+                             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
+        dialog.setDefaultButton(QMessageBox.StandardButton.No)
+        self.log_delete_dialog = dialog
+        try:
+            selected_button = dialog.exec()
+        finally:
+            self.log_delete_dialog = None
+            dialog.deleteLater()
 
         if selected_button != QMessageBox.StandardButton.Yes:
             return
@@ -5057,6 +5293,9 @@ class ApplicationUI:
         is_monitoring_paused: Callable[[], bool],
         submit_service_work=None,
         wake_worker=lambda: None,
+        *,
+        defer_reviews=False,
+        on_pending_changed=lambda count, notify=False: None,
     ) -> None:
         self.engine = engine
         self.store = store
@@ -5065,6 +5304,8 @@ class ApplicationUI:
         self.is_monitoring_paused = is_monitoring_paused
         self.submit_service_work = submit_service_work
         self.wake_worker = wake_worker
+        self.defer_reviews = defer_reviews
+        self.on_pending_changed = on_pending_changed
         self.review_open = False
         self.settings_window: Optional[SettingsWindow] = None
         self.pending_reviews: List[List[ReviewItem]] = []
@@ -5074,6 +5315,17 @@ class ApplicationUI:
     def enqueue_review(self, items: object) -> None:
         if not isinstance(items, list) or not items:
             return
+
+        if self.defer_reviews:
+            # Keep the latest observed configuration while waiting for the user.
+            incoming = {item.key: item for item in items if isinstance(item, ReviewItem)}
+            for group in self.pending_reviews:
+                for index, item in enumerate(group):
+                    replacement = incoming.get(item.key)
+                    if replacement is not None and (replacement.item_hash, replacement.file_content_hash) != (
+                        item.item_hash, item.file_content_hash
+                    ):
+                        group[index] = replacement
 
         existing_keys = set(self.recently_handled_keys)
 
@@ -5093,6 +5345,22 @@ class ApplicationUI:
             return
 
         self.pending_reviews.append(new_items)
+        if self.defer_reviews:
+            self._update_pending_count(notify=True)
+        else:
+            self._show_next_review()
+
+    def _update_pending_count(self, *, notify=False) -> None:
+        if self.defer_reviews:
+            self.on_pending_changed(sum(map(len, self.pending_reviews)), notify)
+
+    def open_pending_reviews(self) -> None:
+        if self.current_review is not None:
+            self.current_review.raise_()
+            self.current_review.activateWindow()
+            return
+        if self.defer_reviews and self.pending_reviews:
+            self.pending_reviews[:] = [[item for group in self.pending_reviews for item in group]]
         self._show_next_review()
 
     def _show_next_review(self) -> None:
@@ -5100,6 +5368,7 @@ class ApplicationUI:
             return
 
         items = self.pending_reviews.pop(0)
+        self._update_pending_count()
 
         items = [
             item
@@ -5148,6 +5417,9 @@ class ApplicationUI:
         for item in items:
             if item.item_type != "service":
                 continue
+            if item.informational:
+                cancelled.append(item)
+                continue
             entry = snapshot.entries.get(item.key) if snapshot is not None else None
             if entry is None or entry.fingerprint != item.item_hash:
                 service_items.append(item)
@@ -5176,7 +5448,8 @@ class ApplicationUI:
 
             self.submit_service_work(work, completed)
         other_items = [item for item in items if item.item_type != "service"]
-        changed = self.engine.commit_review(other_items, confirmed_system_tasks=confirmed) if other_items else []
+        changed = self.engine.commit_review(other_items, confirmed_system_tasks=confirmed,
+                                            defer_review=self.defer_reviews) if other_items else []
         if self.settings_window is not None and self.settings_window.isVisible():
             self.settings_window.refresh_decision_lists()
 
@@ -5186,7 +5459,9 @@ class ApplicationUI:
         if changed:
             self.recently_handled_keys.difference_update(item.key for item in changed)
             self.pending_reviews.insert(0, changed)
-            QTimer.singleShot(0, self._show_next_review)
+            if not self.defer_reviews:
+                QTimer.singleShot(0, self._show_next_review)
+        self._update_pending_count(notify=bool(changed))
 
         for key in handled_keys:
             QTimer.singleShot(
@@ -5213,6 +5488,7 @@ class ApplicationUI:
         ]
 
         self.engine.cancel_review(items)
+        self._update_pending_count()
         self.review_open = False
         self.current_review = None
 
@@ -5227,6 +5503,7 @@ class ApplicationUI:
             self.settings_window is not None
             and self.settings_window.isVisible()
         ):
+            self.settings_window.refresh_logon_task()
             self.settings_window.set_monitoring_paused(
                 self.is_monitoring_paused()
             )

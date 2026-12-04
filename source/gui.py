@@ -83,6 +83,8 @@ LOG_EVENT_LABELS = {
     "MONITORING": "Контроль",
     "SHUTDOWN": "Завершение работы",
     "MONITOR_ERROR": "Ошибка контроля",
+    "TASK_SCAN_ERROR": "Ошибка проверки задач",
+    "TASK_BASELINE_MIGRATED": "Переход на COM",
 }
 LOG_STATUS_LABELS = {
     "NEW_ITEM": "Новая запись",
@@ -117,6 +119,20 @@ from engine import (
     RULE_VALUE,
 )
 from scanners import REGISTRY_TARGETS
+from task_scanner import is_system_task
+
+
+def _confirm_system_task(parent: QWidget | None, item: ReviewItem) -> bool:
+    dialog = QMessageBox(parent)
+    dialog.setIcon(QMessageBox.Icon.Warning)
+    dialog.setWindowTitle("Системное задание Windows")
+    dialog.setTextFormat(Qt.TextFormat.PlainText)
+    dialog.setText(f"Запретить и удалить только это системное задание?\n\n{item.key}")
+    if item.detail:
+        dialog.setInformativeText(item.detail)
+    dialog.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+    dialog.setDefaultButton(QMessageBox.StandardButton.No)
+    return dialog.exec() == QMessageBox.StandardButton.Yes
 
 
 NUMERIC_OPTIONS = (
@@ -443,6 +459,8 @@ class ReviewDialog(QDialog):
             "Отметьте записи, которые нужно разрешить. "
             "Неотмеченные записи будут запрещены и удалены."
         )
+        if any(is_system_task(item.key) for item in items if item.item_type == "task"):
+            instructions.setText(instructions.text() + " Для системных заданий Windows нужно отдельное подтверждение.")
         instructions.setWordWrap(True)
         layout.addWidget(instructions)
 
@@ -454,12 +472,14 @@ class ReviewDialog(QDialog):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setStretchLastSection(True)
+        self.allow_cells = []
 
         for row, item in enumerate(items):
             allow_cell = QTableWidgetItem()
             allow_cell.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsSelectable)
             allow_cell.setCheckState(Qt.CheckState.Checked if item.allowed else Qt.CheckState.Unchecked)
             self.table.setItem(row, 0, allow_cell)
+            self.allow_cells.append(allow_cell)
             self.table.setItem(row, 1, QTableWidgetItem(item.display_name))
 
             normalised_type = item.item_type.strip().casefold()
@@ -559,7 +579,7 @@ class ReviewDialog(QDialog):
         }
 
         for number, item in enumerate(self.items, start=1):
-            cell = self.table.item(number - 1, 0)
+            cell = self.allow_cells[number - 1]
             allowed = (
                 cell is not None
                 and cell.checkState() == Qt.CheckState.Checked
@@ -631,8 +651,7 @@ class ReviewDialog(QDialog):
         )
 
     def apply_review(self) -> None:
-        for row, item in enumerate(self.items):
-            cell = self.table.item(row, 0)
+        for item, cell in zip(self.items, self.allow_cells):
             item.allowed = (
                 cell is not None
                 and cell.checkState() == Qt.CheckState.Checked
@@ -3051,6 +3070,11 @@ class SettingsWindow(QDialog):
         tab = QWidget()
         layout = QVBoxLayout(tab)
 
+        self.task_status_label = QLabel()
+        self.task_status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.task_status_label.setWordWrap(True)
+        layout.addWidget(self.task_status_label)
+
         self.base_tasks_table = (
             self._create_base_table(
                 self.show_base_tasks_context_menu,
@@ -3083,6 +3107,7 @@ class SettingsWindow(QDialog):
         layout.addWidget(self.base_tasks_confirmation)
 
         self.pending_base_task_removals: List[str] = []
+        self._refresh_task_status()
 
         tabs.addTab(tab, "Планировщик")
 
@@ -3098,8 +3123,9 @@ class SettingsWindow(QDialog):
         self.base_tasks_table.setSortingEnabled(False)
         self.base_tasks_table.setRowCount(0)
 
+        self.displayed_task_baseline = self.engine.base_tasks.copy()
         for number, (key, value) in enumerate(
-            self.engine.base_tasks.items(),
+            self.displayed_task_baseline.items(),
             start=1,
         ):
             task_name = key.rstrip("\\").rsplit(
@@ -3176,13 +3202,11 @@ class SettingsWindow(QDialog):
             self.base_tasks_confirmation.setVisible(False)
             return
 
-        for key in keys:
-            self.engine.base_tasks.pop(key, None)
-
-        self.store.save_task_baseline(
-            self.engine.base_tasks
-        )
-        self.engine.reload_all(create_baselines=False)
+        with self.engine.lock:
+            for key in keys:
+                if self.engine.base_tasks.get(key) == self.displayed_task_baseline.get(key):
+                    self.engine.base_tasks.pop(key, None)
+            self.store.save_task_baseline(self.engine.base_tasks)
         self.engine.log(
             "SETTINGS",
             "gui",
@@ -3203,14 +3227,8 @@ class SettingsWindow(QDialog):
         self.base_tasks_confirmation.setVisible(False)
 
     def refresh_base_tasks(self) -> None:
-        (
-            _base_folders,
-            _base_registry,
-            base_tasks,
-        ) = self.store.load_baselines()
-
-        self.engine.base_tasks.clear()
-        self.engine.base_tasks.update(base_tasks)
+        with self.engine.lock:
+            self.engine.base_tasks = self.store.load_baselines()[2]
 
         self.cancel_remove_base_tasks()
         self._reset_path_information(
@@ -3289,6 +3307,22 @@ class SettingsWindow(QDialog):
         if not items:
             return
 
+        if len(items) == 1 and is_system_task(items[0][0]):
+            key, fingerprint = items[0]
+            task = ReviewItem(key, key, "task", "", "Modified", fingerprint, False)
+            if _confirm_system_task(self, task):
+                self.engine.commit_review(
+                    [task], confirmed_system_tasks=frozenset({(key, fingerprint)}), from_task_baseline=True,
+                )
+                self._populate_base_tasks_table()
+                self.refresh_decision_lists()
+            return
+
+        total = len(items)
+        items = [(key, fingerprint) for key, fingerprint in items if not is_system_task(key)]
+        if not items:
+            return
+
         if len(items) == 1:
             message = (
                 "Перенести это задание в список «Запрещённые»?\n\n"
@@ -3310,6 +3344,9 @@ class SettingsWindow(QDialog):
                 "повторного запроса и проверки."
             )
 
+        if total != len(items):
+            message += "\n\nСистемные задания пропущены: подтверждайте их по одному."
+
         selected_button = QMessageBox.question(
             self,
             "Перенести в запрещённые",
@@ -3322,24 +3359,15 @@ class SettingsWindow(QDialog):
         if selected_button != QMessageBox.StandardButton.Yes:
             return
 
-        for key, item_hash in items:
-            self.denied[key] = item_hash
-            self.allowed.pop(key, None)
-            self.engine.base_tasks.pop(
-                key,
-                None,
-            )
-
-        self.store.save_allowed_denied(
-            self.allowed,
-            self.denied,
-        )
-        self.store.save_task_baseline(
-            self.engine.base_tasks
-        )
-        self.engine.reload_all(
-            create_baselines=False
-        )
+        with self.engine.lock:
+            for key, item_hash in items:
+                if self.engine.base_tasks.get(key) == item_hash:
+                    self.denied[key] = item_hash
+                    self.allowed.pop(key, None)
+                    self.engine.base_tasks.pop(key, None)
+            self.store.save_allowed_denied(self.allowed, self.denied)
+            self.store.save_task_baseline(self.engine.base_tasks)
+            self.engine.reload_all(create_baselines=False)
 
         self.engine.log(
             "SETTINGS",
@@ -3648,6 +3676,7 @@ class SettingsWindow(QDialog):
         )
 
     def _refresh_log_if_changed(self) -> None:
+        self._refresh_task_status()
         current_signature = self._log_file_signature()
 
         if current_signature == self.log_file_signature:
@@ -3658,6 +3687,23 @@ class SettingsWindow(QDialog):
         self.refresh_log_table(
             preserve_view=True
         )
+
+    def _refresh_task_status(self) -> None:
+        snapshot = self.engine.task_snapshot
+        if self.engine.settings.get("MonitorTasks", "1") != "1":
+            text = "Контроль заданий выключен"
+        elif snapshot is None:
+            text = "Ожидание проверки задач"
+        elif snapshot.errors:
+            text = f"Ошибка проверки задач: {snapshot.errors[0]}"
+            if snapshot.entries:
+                text += f". Снимок неполный: {len(snapshot.entries)} заданий"
+        else:
+            text = f"Задач обнаружено: {len(snapshot.entries)}"
+        self.task_status_label.setText(text)
+        if self.displayed_task_baseline != self.engine.base_tasks:
+            self.cancel_remove_base_tasks()
+            self._populate_base_tasks_table()
 
     def refresh_log_table(
         self,
@@ -4821,13 +4867,24 @@ class ApplicationUI:
             if pending_group
         ]
 
-        self.engine.commit_review(items)
+        confirmed = frozenset(
+            (item.key, item.item_hash)
+            for item in items
+            if not item.allowed and item.item_type == "task" and is_system_task(item.key)
+            and _confirm_system_task(self.current_review, item)
+        )
+        changed = self.engine.commit_review(items, confirmed_system_tasks=confirmed)
 
         if self.settings_window is not None and self.settings_window.isVisible():
             self.settings_window.refresh_decision_lists()
 
         self.review_open = False
         self.current_review = None
+
+        if changed:
+            self.recently_handled_keys.difference_update(item.key for item in changed)
+            self.pending_reviews.insert(0, changed)
+            QTimer.singleShot(0, self._show_next_review)
 
         for key in handled_keys:
             QTimer.singleShot(

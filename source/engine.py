@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import os
 import threading
+from time import monotonic
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, Iterable, List
 
 from config_store import ConfigStore, Paths
-from scanners import delete_registry_value, delete_task, scan_folders, scan_registry, scan_tasks, stable_hash
+from scanners import delete_registry_value, delete_task, scan_folders, scan_registry, scan_tasks
+from task_scanner import TaskDeletion, TaskEntry, TaskSnapshot, is_system_task
 
 
 RULE_VALUE = "*"
@@ -44,8 +46,12 @@ class MonitorEngine:
         self.base_folders: Dict[str, str] = {}
         self.base_registry: Dict[str, str] = {}
         self.base_tasks: Dict[str, str] = {}
-        self.cached_tasks: Dict[str, str] = {}
-        self.last_task_scan = datetime.min
+        self.cached_tasks: dict[str, TaskEntry] = {}
+        self.last_task_scan: float | None = None
+        self.task_snapshot: TaskSnapshot | None = None
+        self.task_baseline_current = False
+        self.task_baseline_created_this_snapshot = False
+        self.task_rechecks: set[str] = set()
         self.last_log_entries: Dict[
             tuple[str, str, str, str, str],
             datetime,
@@ -55,12 +61,17 @@ class MonitorEngine:
 
     def reload_all(self, create_baselines: bool = False) -> None:
         with self.lock:
+            previous = self.settings
             self.settings = self.store.load_settings()
+            if previous.get("MonitorTasks", "1") != self.settings.get("MonitorTasks", "1"):
+                self.last_task_scan = None
+                self.task_snapshot = None
             self.folders, self.registry_tokens = self.store.load_locations()
             self.allowed, self.denied = self.store.load_allowed_denied()
             if create_baselines:
                 self.create_baselines_if_needed()
             self.base_folders, self.base_registry, self.base_tasks = self.store.load_baselines()
+            self.task_baseline_current = self.store.task_baseline_is_current()
 
     def create_baselines_if_needed(self) -> None:
         if self.settings.get("PersistentBaseline", "1") != "1":
@@ -69,10 +80,6 @@ class MonitorEngine:
             folders = scan_folders(self.folders)
             registry = scan_registry(self.registry_tokens) if self.settings.get("Registry", "1") == "1" else {}
             self.store.save_startup_baseline(folders, registry)
-        if self.settings.get("MonitorTasks", "1") == "1" and not self.paths.base_tasks.exists():
-            tasks = scan_tasks()
-            task_hashes = {name: stable_hash(f"{name}|{command}") for name, command in tasks.items()}
-            self.store.save_task_baseline(task_hashes)
 
     def initialise_logging(self) -> None:
         if self.settings.get("ClearLogOnStart", "0") == "1":
@@ -221,14 +228,24 @@ class MonitorEngine:
             for key, item_hash in current_registry.items():
                 display = key.rsplit("|", 1)[-1] or "(Default)"
                 self._process_item(items, key, display, "reg", key, item_hash, self.base_registry)
-            for name, command in current_tasks.items():
-                item_hash = stable_hash(f"{name}|{command}")
-                self._process_item(items, name, name, "task", command, item_hash, self.base_tasks)
+            for name, entry in current_tasks.items():
+                if name in self.task_rechecks and name not in self.cancelled:
+                    items.append(self._changed_task(name, entry))
+                else:
+                    self._process_item(
+                        items, name, name, "task", entry.command, entry.fingerprint,
+                        self.base_tasks if self.task_baseline_current else {},
+                        task_auto_delete=(self.task_snapshot is not None and not self.task_snapshot.errors),
+                    )
 
             if self.settings.get("ShowReview", "1") == "0":
                 remaining: List[ReviewItem] = []
 
                 for item in items:
+                    if item.item_type == "task":
+                        # Task decisions, including protection and stale checks, were handled above.
+                        remaining.append(item)
+                        continue
                     denied_rule = self._matching_decision_rule(
                         self.denied,
                         item.key,
@@ -255,15 +272,47 @@ class MonitorEngine:
 
             return items
 
-    def _current_tasks(self) -> Dict[str, str]:
+    def _current_tasks(self) -> dict[str, TaskEntry]:
         if self.settings.get("MonitorTasks", "1") != "1":
+            self.last_task_scan = None
+            self.task_snapshot = None
             return {}
-        interval = int(self.settings.get("MonitorTimeTasks", "60000"))
-        elapsed_ms = (datetime.now() - self.last_task_scan).total_seconds() * 1000
-        if not self.cached_tasks or elapsed_ms >= interval:
-            self.cached_tasks = scan_tasks()
-            self.last_task_scan = datetime.now()
-        return dict(self.cached_tasks)
+
+        interval = int(self.settings.get("MonitorTimeTasks", "60000")) / 1000
+        migration_pending = self.settings.get("PersistentBaseline", "1") == "1" and not self.task_baseline_current
+        if self.last_task_scan is None or monotonic() - self.last_task_scan >= interval:
+            snapshot = scan_tasks()
+            self.last_task_scan = monotonic()
+            self.task_baseline_created_this_snapshot = False
+            if not snapshot.errors:
+                self.cached_tasks = snapshot.entries.copy()
+                self.task_rechecks.intersection_update(snapshot.entries)
+                if migration_pending:
+                    hashes = {path: entry.fingerprint for path, entry in snapshot.entries.items()}
+                    try:
+                        self.store.save_task_baseline(hashes, migrate=True)
+                    except OSError as error:
+                        detail = f"Не удалось сохранить базу заданий ({type(error).__name__})"
+                        snapshot = TaskSnapshot(snapshot.entries, (detail,))
+                    else:
+                        self.base_tasks = hashes
+                        self.task_baseline_current = True
+                        self.task_baseline_created_this_snapshot = True
+                        self.log("TASK_BASELINE_MIGRATED", "task", "BaseTasks.ini", f"Переход на COM; задач: {len(hashes)}", "SUCCESS")
+
+            self.task_snapshot = snapshot
+            for detail in snapshot.errors:
+                self.log("TASK_SCAN_ERROR", "task", "", detail, "WARNING" if snapshot.entries else "FAILED")
+
+        if migration_pending or self.task_baseline_created_this_snapshot or self.task_snapshot is None:
+            return {}
+        if self.task_snapshot.errors:
+            return self.task_snapshot.entries.copy()
+        return self.cached_tasks.copy()
+
+    @staticmethod
+    def _changed_task(path: str, entry: TaskEntry) -> ReviewItem:
+        return ReviewItem(path, path, "task", entry.command, "Modified", entry.fingerprint, False)
 
     @staticmethod
     def _matching_decision_rule(
@@ -386,6 +435,8 @@ class MonitorEngine:
         detail: str,
         item_hash: str,
         baseline: Dict[str, str],
+        *,
+        task_auto_delete: bool = True,
     ) -> None:
         if key in self.cancelled:
             return
@@ -397,6 +448,15 @@ class MonitorEngine:
             )
             == "1"
         )
+        automatic = self.settings.get("NotifyDeniedAgain", "1") != "1"
+        if item_type == "task":
+            automatic = (
+                (automatic or self.settings.get("ShowReview", "1") == "0")
+                and task_auto_delete
+                and not is_system_task(key)
+                # Old exact fingerprints cannot authorize deletion of the new definition.
+                and self.denied.get(key, item_hash) == item_hash
+            )
 
         denied_rule = self._matching_decision_rule(
             self.denied,
@@ -416,13 +476,7 @@ class MonitorEngine:
                 allowed=False,
             )
 
-            if (
-                self.settings.get(
-                    "NotifyDeniedAgain",
-                    "1",
-                )
-                != "1"
-            ):
+            if automatic:
                 self.log(
                     "DETECT_DENIED_RULE",
                     item_type,
@@ -430,7 +484,7 @@ class MonitorEngine:
                     f"{detail} | Rule: {denied_rule}",
                     "AUTO_DELETE",
                 )
-                self.remove_item(item)
+                self._remove_automatically(item, output)
                 return
 
             self.log(
@@ -455,13 +509,7 @@ class MonitorEngine:
                 else "DETECT_RECREATED"
             )
 
-            if (
-                self.settings.get(
-                    "NotifyDeniedAgain",
-                    "1",
-                )
-                != "1"
-            ):
+            if automatic:
                 item = ReviewItem(
                     key=key,
                     display_name=display_name,
@@ -478,7 +526,7 @@ class MonitorEngine:
                     detail,
                     "AUTO_DELETE",
                 )
-                self.remove_item(item)
+                self._remove_automatically(item, output)
                 return
 
             self.log(
@@ -581,18 +629,42 @@ class MonitorEngine:
             )
         )
 
-    def commit_review(self, items: Iterable[ReviewItem]) -> None:
+    def commit_review(
+        self, items: Iterable[ReviewItem], *, confirmed_system_tasks: frozenset[tuple[str, str]] = frozenset(),
+        from_task_baseline: bool = False,
+    ) -> list[ReviewItem]:
+        changed = []
         with self.lock:
+            baseline_changed = False
             for item in items:
                 if item.allowed:
                     self.allowed[item.key] = item.item_hash
                     self.denied.pop(item.key, None)
+                    if item.item_type == "task":
+                        self.task_rechecks.discard(item.key)
                     self.log("REVIEW_ALLOW", item.item_type, item.key, item.detail, "SUCCESS")
                 else:
+                    if item.item_type == "task":
+                        confirmed = (item.key, item.item_hash) in confirmed_system_tasks
+                        if is_system_task(item.key) and not confirmed:
+                            continue
+                        result = self._remove_task(item, system_confirmed=confirmed)
+                        if result.state == "changed" and result.entry is not None:
+                            changed.append(self._changed_task(item.key, result.entry))
+                            continue
+                        if result.state == "failed":
+                            continue
+                        if from_task_baseline:
+                            self.base_tasks.pop(item.key, None)
+                            baseline_changed = True
                     self.denied[item.key] = item.item_hash
                     self.allowed.pop(item.key, None)
-                    self.remove_item(item)
+                    if item.item_type != "task":
+                        self.remove_item(item)
             self.store.save_allowed_denied(self.allowed, self.denied)
+            if baseline_changed:
+                self.store.save_task_baseline(self.base_tasks)
+        return changed
 
     def cancel_review(self, items: Iterable[ReviewItem]) -> None:
         expiry = datetime.now() + timedelta(minutes=60)
@@ -604,6 +676,40 @@ class MonitorEngine:
     def _clean_cancelled(self) -> None:
         now = datetime.now()
         self.cancelled = {key: expiry for key, expiry in self.cancelled.items() if expiry > now}
+
+    def _remove_automatically(self, item: ReviewItem, output: list[ReviewItem]) -> None:
+        if item.item_type != "task":
+            self.remove_item(item)
+            return
+        result = self._remove_task(item)
+        if result.state == "changed" and result.entry is not None:
+            output.append(self._changed_task(item.key, result.entry))
+
+    def _remove_task(self, item: ReviewItem, *, system_confirmed: bool = False) -> TaskDeletion:
+        if self.settings.get("MonitorTasks", "1") != "1":
+            result = TaskDeletion("failed", error="Контроль заданий выключен")
+        else:
+            result = delete_task(item.key, item.item_hash, system_confirmed=system_confirmed)
+        status = "FAILED"
+        detail = result.error
+        if result.state in ("deleted", "missing"):
+            self.cached_tasks.pop(item.key, None)
+            if self.task_snapshot is not None:
+                self.task_snapshot.entries.pop(item.key, None)
+            self.task_rechecks.discard(item.key)
+            status = "SUCCESS"
+            detail = "Задание отсутствует" if result.state == "missing" else "Задание удалено"
+        elif result.state == "changed" and result.entry is not None:
+            # Keep only verified entries in the latest view and never authorize their automatic deletion.
+            if self.task_snapshot is not None:
+                self.task_snapshot.entries[item.key] = result.entry
+                if not self.task_snapshot.errors:
+                    self.cached_tasks[item.key] = result.entry
+            self.task_rechecks.add(item.key)
+            status = "WARNING"
+            detail = "Задание изменилось; требуется повторная проверка"
+        self.log("REMOVE_TASK", "task", item.key, detail, status)
+        return result
 
     def remove_item(self, item: ReviewItem) -> bool:
         success = False
@@ -618,8 +724,6 @@ class MonitorEngine:
         elif item.item_type == "reg":
             success = delete_registry_value(item.key)
         elif item.item_type == "task":
-            success = delete_task(item.key)
-            if success:
-                self.cached_tasks.pop(item.key, None)
+            return self._remove_task(item).state in ("deleted", "missing")
         self.log(f"REMOVE_{item.item_type.upper()}", item.item_type, item.key, item.detail, "SUCCESS" if success else "FAILED")
         return success

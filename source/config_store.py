@@ -208,5 +208,18 @@ class ConfigStore:
     def save_startup_baseline(self, folders: Dict[str, str], registry: Dict[str, str]) -> None:
         self._write_sections(self.paths.base_startup, {"Folders": folders, "Registry": registry})
 
-    def save_task_baseline(self, tasks: Dict[str, str]) -> None:
-        self._write_sections(self.paths.base_tasks, {"BaseTasks": tasks})
+    def task_baseline_is_current(self) -> bool:
+        return self._read(self.paths.base_tasks).get("Schema", "Version", fallback="") == "COM-1"
+
+    def save_task_baseline(self, tasks: Dict[str, str], *, migrate: bool = False) -> None:
+        path = self.paths.base_tasks
+        sections = {"BaseTasks": tasks}
+        if migrate:
+            backup = path.with_suffix(path.suffix + ".pre-com.bak")
+            if path.exists() and not backup.exists():
+                temp = backup.with_suffix(backup.suffix + ".tmp")
+                temp.write_bytes(path.read_bytes())
+                os.replace(temp, backup)
+        if migrate or self.task_baseline_is_current():
+            sections["Schema"] = {"Version": "COM-1"}
+        self._write_sections(path, sections)

@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-import csv
 import hashlib
-import io
 import os
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, Optional, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from task_scanner import TaskDeletion, TaskSnapshot
 
 try:
     import winreg
@@ -181,47 +181,10 @@ def scan_registry(tokens: Dict[str, str]) -> Dict[str, str]:
     return results
 
 
-def scan_tasks() -> Dict[str, str]:
-    command = ["schtasks", "/query", "/fo", "CSV", "/v"]
-    try:
-        completed = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            timeout=120,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return {}
-    if completed.returncode != 0 or not completed.stdout.strip():
-        return {}
+def scan_tasks() -> TaskSnapshot:
+    from task_scanner import scan_tasks as scan
 
-    reader = csv.DictReader(io.StringIO(completed.stdout))
-    results: Dict[str, str] = {}
-    for row in reader:
-        task_name = _first_value(row, "TaskName", "Task Name")
-        task_command = _first_value(row, "Task To Run", "Actions", "Action")
-        if task_name and task_command:
-            results[task_name] = task_command
-    return results
-
-
-def _first_value(row: Dict[str, str], *names: str) -> str:
-    lowered = {
-        str(key).strip().lower(): (value or "").strip()
-        for key, value in row.items()
-        if key is not None
-    }
-
-    for name in names:
-        value = lowered.get(name.lower(), "")
-        if value:
-            return value
-
-    return ""
+    return scan()
 
 
 def delete_registry_value(key_spec: str) -> bool:
@@ -241,15 +204,7 @@ def delete_registry_value(key_spec: str) -> bool:
     return False
 
 
-def delete_task(task_name: str) -> bool:
-    try:
-        completed = subprocess.run(
-            ["schtasks", "/delete", "/tn", task_name, "/f"],
-            capture_output=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            timeout=60,
-            check=False,
-        )
-        return completed.returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+def delete_task(path: str, fingerprint: str, *, system_confirmed: bool = False) -> TaskDeletion:
+    from task_scanner import delete_task as delete
+
+    return delete(path, fingerprint, system_confirmed=system_confirmed)

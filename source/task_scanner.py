@@ -1,0 +1,202 @@
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Literal
+from xml.etree import ElementTree as ET
+
+from scanners import stable_hash
+
+
+TASK_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
+NOT_FOUND = {0x80070002, 0x80070003}
+
+
+@dataclass(frozen=True)
+class TaskEntry:
+    command: str
+    fingerprint: str
+
+
+@dataclass(frozen=True)
+class TaskSnapshot:
+    entries: dict[str, TaskEntry]
+    errors: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TaskDeletion:
+    state: Literal["deleted", "missing", "changed", "failed"]
+    entry: TaskEntry | None = None
+    error: str = ""
+
+
+def is_system_task(path: str) -> bool:
+    return path.casefold().startswith("\\microsoft\\windows\\")
+
+
+def _hresults(error: Exception) -> tuple[int, ...]:
+    info = getattr(error, "excepinfo", None)
+    codes = (getattr(error, "hresult", None), info[5] if info and len(info) > 5 else None)
+    return tuple(code & 0xFFFFFFFF for code in codes if isinstance(code, int) and code)
+
+
+def _diagnostic(folder: str, operation: str, error: Exception) -> str:
+    # COM descriptions and XML parser input may contain task data. Use codes only.
+    codes = ", ".join(f"0x{code:08X}" for code in _hresults(error))
+    return f"{operation} ({folder}): " + (f"HRESULT {codes}" if codes else type(error).__name__)
+
+
+@contextmanager
+def _com_dispatch():
+    import pythoncom
+    from win32com.client.dynamic import Dispatch
+
+    initialized = False
+    try:
+        try:
+            pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
+            initialized = True
+        except pythoncom.com_error as error:
+            if 0x80010106 not in _hresults(error):  # Already initialized in a different apartment.
+                raise
+        yield Dispatch
+    finally:
+        if initialized:
+            pythoncom.CoUninitialize()
+
+
+def _qualified(name: str) -> str:
+    return f"{{{TASK_NS}}}{name}"
+
+
+def _path_parts(path: str) -> tuple[str, str]:
+    parts = path.split("\\")
+    if parts[0] or len(parts) < 2 or any(
+        not part or part in (".", "..") or "/" in part or "\0" in part for part in parts[1:]
+    ):
+        raise ValueError("Invalid registered task path")
+    parent, name = path.rsplit("\\", 1)
+    return parent or "\\", name
+
+
+def _entry(task, path: str) -> TaskEntry:
+    root = ET.fromstring(task.Xml)
+    actions = root.find(_qualified("Actions"))
+    if root.tag != _qualified("Task") or actions is None:
+        raise ValueError("Invalid task XML")
+
+    display = []
+    for action in actions:
+        kind = action.tag.rsplit("}", 1)[-1]
+        if kind == "Exec":
+            command = action.findtext(_qualified("Command"), "")
+            arguments = action.findtext(_qualified("Arguments"), "")
+            directory = action.findtext(_qualified("WorkingDirectory"), "")
+            text = " ".join(part for part in (command, arguments) if part)
+            if directory:
+                text += f" (Рабочая папка: {directory})"
+            display.append(text or kind)
+        else:
+            identifier = action.findtext(_qualified("ClassId")) or action.get("id")
+            display.append(f"{kind}: {identifier}" if identifier else kind)
+
+    definition = ET.Element("Definition")
+    for name in ("Actions", "Triggers", "Principals", "Settings"):
+        section = root.find(_qualified(name))
+        if section is None:
+            continue
+        for node in section.iter():
+            if len(node) and node.text and not node.text.strip():
+                node.text = None
+            if node.tail and not node.tail.strip():
+                node.tail = None
+        definition.append(section)
+    xml = ET.canonicalize(ET.tostring(definition, encoding="unicode"))
+    enabled = int(bool(task.Enabled))
+    return TaskEntry("; ".join(display), stable_hash(f"{path}|{enabled}|{xml}"))
+
+
+def _walk(folder, path: str, entries: dict[str, TaskEntry], errors: list[str]) -> None:
+    try:
+        for task in folder.GetTasks(1):
+            try:
+                task_path = task.Path
+                parent, _name = _path_parts(task_path)
+                if parent.casefold() != path.casefold():
+                    raise ValueError("Task is outside the enumerated folder")
+                entries[task_path] = _entry(task, task_path)
+            except Exception as error:
+                errors.append(_diagnostic(path, "Чтение задания", error))
+    except Exception as error:
+        errors.append(_diagnostic(path, "Перечисление заданий", error))
+
+    try:
+        for child in folder.GetFolders(0):
+            try:
+                child_path = child.Path
+                parent, _name = _path_parts(child_path)
+                if parent.casefold() != path.casefold():
+                    raise ValueError("Invalid subfolder")
+                _walk(child, child_path, entries, errors)
+            except Exception as error:
+                errors.append(_diagnostic(path, "Чтение папки", error))
+    except Exception as error:
+        errors.append(_diagnostic(path, "Перечисление папок", error))
+
+
+def _scan(dispatch, entries: dict[str, TaskEntry], errors: list[str]) -> None:
+    service = dispatch("Schedule.Service")
+    service.Connect()
+    _walk(service.GetFolder("\\"), "\\", entries, errors)
+
+
+def scan_tasks() -> TaskSnapshot:
+    entries: dict[str, TaskEntry] = {}
+    errors: list[str] = []
+    try:
+        with _com_dispatch() as dispatch:
+            _scan(dispatch, entries, errors)
+    except Exception as error:
+        errors.append(_diagnostic("\\", "Подключение к планировщику", error))
+    return TaskSnapshot(entries, tuple(dict.fromkeys(errors)))
+
+
+def _delete(dispatch, path: str, parent: str, name: str, fingerprint: str) -> TaskDeletion:
+    service = dispatch("Schedule.Service")
+    service.Connect()
+    try:
+        folder = service.GetFolder(parent)
+        task = folder.GetTask(name)
+    except Exception as error:
+        if NOT_FOUND.intersection(_hresults(error)):
+            return TaskDeletion("missing")
+        raise
+
+    if task.Path.casefold() != path.casefold():
+        return TaskDeletion("failed", error="Путь зарегистрированного задания не совпадает")
+    current = _entry(task, task.Path)
+    if current.fingerprint != fingerprint:
+        return TaskDeletion("changed", current)
+    try:
+        folder.DeleteTask(name, 0)
+    except Exception as error:
+        if NOT_FOUND.intersection(_hresults(error)):
+            return TaskDeletion("missing")
+        raise
+    return TaskDeletion("deleted")
+
+
+def delete_task(path: str, fingerprint: str, *, system_confirmed: bool = False) -> TaskDeletion:
+    if is_system_task(path) and not system_confirmed:
+        return TaskDeletion("failed", error="Для системного задания требуется отдельное подтверждение")
+    parent = "\\"
+    try:
+        parent, name = _path_parts(path)
+        with _com_dispatch() as dispatch:
+            try:
+                return _delete(dispatch, path, parent, name, fingerprint)
+            except Exception as error:
+                return TaskDeletion("failed", error=_diagnostic(parent, "Удаление задания", error))
+    except Exception as error:
+        return TaskDeletion("failed", error=_diagnostic(parent, "Подключение к планировщику", error))

@@ -84,7 +84,7 @@ LOG_EVENT_LABELS = {
     "SHUTDOWN": "Завершение работы",
     "MONITOR_ERROR": "Ошибка контроля",
     "TASK_SCAN_ERROR": "Ошибка проверки задач",
-    "TASK_BASELINE_MIGRATED": "Переход на COM",
+    "TASK_BASELINE_MIGRATED": "Обновление базы задач",
 }
 LOG_STATUS_LABELS = {
     "NEW_ITEM": "Новая запись",
@@ -95,6 +95,7 @@ LOG_STATUS_LABELS = {
     "BASELINE_ITEM_MODIFIED": "Исходная запись изменена",
     "AUTO_DELETE": "Автоматическое удаление",
     "SUPPRESSED_60_MINUTES": "Отложено на 60 минут",
+    "TASK_UNCHANGED_SUPPRESSED": "До изменения задания",
     "SUCCESS": "Успешно",
     "FAILED": "Ошибка",
     "WARNING": "Предупреждение",
@@ -119,7 +120,7 @@ from engine import (
     RULE_VALUE,
 )
 from scanners import REGISTRY_TARGETS
-from task_scanner import is_system_task
+from task_scanner import TASK_CATEGORIES, is_system_task
 
 
 def _confirm_system_task(parent: QWidget | None, item: ReviewItem) -> bool:
@@ -507,9 +508,15 @@ class ReviewDialog(QDialog):
             self.table.setItem(
                 row, 3, QTableWidgetItem(REVIEW_STATUS_LABELS.get(item.status, item.status))
             )
-            self.table.setItem(row, 4, QTableWidgetItem(item.detail))
+            detail = QTableWidgetItem(item.task_changes or item.detail)
+            if item.task_changes:
+                detail.setToolTip(item.task_changes)
+            self.table.setItem(row, 4, detail)
 
         self.table.resizeColumnsToContents()
+        if any(item.task_changes for item in items):
+            self.table.setColumnWidth(4, min(520, self.table.columnWidth(4)))
+            self.table.resizeRowsToContents()
         self.table.setSortingEnabled(True)
         layout.addWidget(self.table)
 
@@ -969,6 +976,9 @@ class SettingsWindow(QDialog):
 
             if check is not None:
                 check.setChecked(default_checked)
+
+        for key in TASK_CATEGORIES:
+            self.option_checks[key].setChecked(True)
 
         system_button = self.theme_buttons.get("System")
 
@@ -3075,6 +3085,24 @@ class SettingsWindow(QDialog):
         self.task_status_label.setWordWrap(True)
         layout.addWidget(self.task_status_label)
 
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("Категория:"))
+        self.task_category_filter = QComboBox()
+        self.task_category_filter.addItem("Все", "")
+        for key, label in TASK_CATEGORIES.items():
+            self.task_category_filter.addItem(label, key)
+        controls.addWidget(self.task_category_filter)
+        controls.addSpacing(12)
+        controls.addWidget(QLabel("Контролировать:"))
+        for key, label in TASK_CATEGORIES.items():
+            check = QCheckBox(label)
+            check.setChecked(self.settings.get(key, "1") == "1")
+            self.option_checks[key] = check
+            controls.addWidget(check)
+        controls.addStretch()
+        layout.addLayout(controls)
+        layout.addWidget(QLabel("Категория предварительная и не подтверждает безопасность задания."))
+
         self.base_tasks_table = (
             self._create_base_table(
                 self.show_base_tasks_context_menu,
@@ -3082,6 +3110,11 @@ class SettingsWindow(QDialog):
             )
         )
 
+        self.base_tasks_table.insertColumn(6)
+        self.base_tasks_table.setHorizontalHeaderItem(6, QTableWidgetItem("Категория"))
+        self.base_tasks_table.setColumnWidth(6, 100)
+        self.base_tasks_table.horizontalHeader().moveSection(6, 3)
+        self.base_tasks_table.setColumnHidden(5, True)
         layout.addWidget(self.base_tasks_table)
         self._populate_base_tasks_table()
         self.base_tasks_table.setSortingEnabled(True)
@@ -3106,7 +3139,9 @@ class SettingsWindow(QDialog):
         )
         layout.addWidget(self.base_tasks_confirmation)
 
-        self.pending_base_task_removals: List[str] = []
+        self.pending_base_task_removals: dict[str, str] = {}
+        self.base_tasks_information.setTextFormat(Qt.TextFormat.PlainText)
+        self.task_category_filter.currentIndexChanged.connect(self._filter_base_tasks)
         self._refresh_task_status()
 
         tabs.addTab(tab, "Планировщик")
@@ -3123,11 +3158,12 @@ class SettingsWindow(QDialog):
         self.base_tasks_table.setSortingEnabled(False)
         self.base_tasks_table.setRowCount(0)
 
-        self.displayed_task_baseline = self.engine.base_tasks.copy()
-        for number, (key, value) in enumerate(
-            self.displayed_task_baseline.items(),
-            start=1,
-        ):
+        snapshot = self.engine.task_snapshot
+        self.displayed_tasks = snapshot.entries.copy() if snapshot is not None else {}
+        selected = self.task_category_filter.currentData()
+        for key, entry in self.displayed_tasks.items():
+            if selected and selected != entry.category:
+                continue
             task_name = key.rstrip("\\").rsplit(
                 "\\",
                 1,
@@ -3135,11 +3171,14 @@ class SettingsWindow(QDialog):
 
             self._add_base_table_row(
                 self.base_tasks_table,
-                number,
+                self.base_tasks_table.rowCount() + 1,
                 task_name or key,
                 "Task",
                 key,
-                value,
+                entry.fingerprint,
+            )
+            self.base_tasks_table.setItem(
+                self.base_tasks_table.rowCount() - 1, 6, QTableWidgetItem(TASK_CATEGORIES[entry.category])
             )
 
         self.base_tasks_table.resizeRowsToContents()
@@ -3150,6 +3189,14 @@ class SettingsWindow(QDialog):
             sort_column,
             sort_order,
         )
+        self._show_task_count(snapshot)
+
+    def _filter_base_tasks(self) -> None:
+        self.cancel_remove_base_tasks()
+        self._reset_path_information(self.base_tasks_information)
+        self._populate_base_tasks_table()
+        self.base_tasks_table.setCurrentItem(None)
+        self.base_tasks_table.clearSelection()
 
     def _checked_base_task_keys(self) -> List[str]:
         return self._checked_column_values(
@@ -3174,62 +3221,55 @@ class SettingsWindow(QDialog):
             QMessageBox.information(
                 self,
                 "StartupGuard",
-                "Отметьте задания, которые нужно удалить из исходного списка.",
+                "Отметьте задания, которые нужно удалить из планировщика Windows.",
             )
             return
 
-        self.pending_base_task_removals = keys
+        self.pending_base_task_removals = {key: self.displayed_tasks[key].fingerprint for key in keys}
 
         if len(keys) == 1:
             self.base_tasks_confirmation_label.setText(
-                "Удалить это задание из списка "
-                "«Планировщик»?\n"
+                "Удалить это задание из планировщика Windows?\n"
                 f"{keys[0]}"
             )
         else:
             self.base_tasks_confirmation_label.setText(
                 "Удалить отмеченные задания "
-                f"({len(keys)}) из списка "
-                "«Планировщик»?"
+                f"({len(keys)}) из планировщика Windows?"
             )
 
         self.base_tasks_confirmation.setVisible(True)
 
     def confirm_remove_base_tasks(self) -> None:
-        keys = list(self.pending_base_task_removals)
-
-        if not keys:
-            self.base_tasks_confirmation.setVisible(False)
-            return
-
-        with self.engine.lock:
-            for key in keys:
-                if self.engine.base_tasks.get(key) == self.displayed_task_baseline.get(key):
-                    self.engine.base_tasks.pop(key, None)
-            self.store.save_task_baseline(self.engine.base_tasks)
-        self.engine.log(
-            "SETTINGS",
-            "gui",
-            "base_tasks_remove",
-            f"{len(keys)} item(s) removed",
-            "SUCCESS",
-        )
-
-        self.pending_base_task_removals = []
-        self.base_tasks_confirmation.setVisible(False)
-        self._reset_path_information(
-            self.base_tasks_information
-        )
+        pending = self.pending_base_task_removals.copy()
+        self.cancel_remove_base_tasks()
+        results = []
+        deleted = False
+        for key, fingerprint in pending.items():
+            item = ReviewItem(key, key, "task", "", "Modified", fingerprint, False)
+            system = is_system_task(key)
+            if system and not _confirm_system_task(self, item):
+                results.append(f"{key}: отменено")
+                continue
+            result = self.engine.delete_base_task(item, system_confirmed=system)
+            deleted |= result.state == "deleted"
+            reason = result.error or {
+                "deleted": "задание удалено", "missing": "задание отсутствует; запись сохранена",
+                "changed": "задание изменилось; запись сохранена", "failed": "не удалось удалить задание",
+            }[result.state]
+            results.append(f"{key}: {reason}")
+        if results:
+            self.base_tasks_information.setText("\n".join(results))
+        if deleted:
+            self.refresh_decision_lists()
         self._populate_base_tasks_table()
 
     def cancel_remove_base_tasks(self) -> None:
-        self.pending_base_task_removals = []
+        self.pending_base_task_removals = {}
         self.base_tasks_confirmation.setVisible(False)
 
     def refresh_base_tasks(self) -> None:
-        with self.engine.lock:
-            self.engine.base_tasks = self.store.load_baselines()[2]
-
+        self.engine.request_task_scan()
         self.cancel_remove_base_tasks()
         self._reset_path_information(
             self.base_tasks_information
@@ -3361,7 +3401,9 @@ class SettingsWindow(QDialog):
 
         with self.engine.lock:
             for key, item_hash in items:
-                if self.engine.base_tasks.get(key) == item_hash:
+                snapshot = self.engine.task_snapshot
+                current = snapshot.entries.get(key) if snapshot is not None else None
+                if current is not None and current.fingerprint == item_hash:
                     self.denied[key] = item_hash
                     self.allowed.pop(key, None)
                     self.engine.base_tasks.pop(key, None)
@@ -3690,20 +3732,26 @@ class SettingsWindow(QDialog):
 
     def _refresh_task_status(self) -> None:
         snapshot = self.engine.task_snapshot
+        entries = snapshot.entries if snapshot is not None else {}
+        if self.displayed_tasks != entries:
+            if any(key not in entries or entries[key].fingerprint != fingerprint
+                   for key, fingerprint in self.pending_base_task_removals.items()):
+                self.cancel_remove_base_tasks()
+            self._populate_base_tasks_table()
+        else:
+            self._show_task_count(snapshot)
+
+    def _show_task_count(self, snapshot) -> None:
+        count = f"Показано: {self.base_tasks_table.rowCount()} из {len(self.displayed_tasks)}"
         if self.engine.settings.get("MonitorTasks", "1") != "1":
             text = "Контроль заданий выключен"
         elif snapshot is None:
             text = "Ожидание проверки задач"
         elif snapshot.errors:
-            text = f"Ошибка проверки задач: {snapshot.errors[0]}"
-            if snapshot.entries:
-                text += f". Снимок неполный: {len(snapshot.entries)} заданий"
+            text = f"Ошибка проверки задач: {snapshot.errors[0]}. Неполный снимок. {count} полученных"
         else:
-            text = f"Задач обнаружено: {len(snapshot.entries)}"
+            text = count
         self.task_status_label.setText(text)
-        if self.displayed_task_baseline != self.engine.base_tasks:
-            self.cancel_remove_base_tasks()
-            self._populate_base_tasks_table()
 
     def refresh_log_table(
         self,

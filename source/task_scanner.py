@@ -10,12 +10,26 @@ from scanners import stable_hash
 
 TASK_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 NOT_FOUND = {0x80070002, 0x80070003}
+TASK_CATEGORIES = {
+    "MonitorTasksWindows": "Windows",
+    "MonitorTasksMicrosoft": "Microsoft",
+    "MonitorTasksThirdParty": "Сторонние",
+}
+TASK_FIELDS = ("Команда", "Состояние", "Триггер", "Параметры запуска")
+TRIGGER_LABELS = {
+    "LogonTrigger": "при входе", "BootTrigger": "при запуске системы",
+    "TimeTrigger": "по времени", "CalendarTrigger": "по расписанию",
+    "IdleTrigger": "при простое", "EventTrigger": "по событию",
+    "RegistrationTrigger": "при регистрации", "SessionStateChangeTrigger": "при изменении сеанса",
+}
 
 
 @dataclass(frozen=True)
 class TaskEntry:
     command: str
     fingerprint: str
+    category: str = "MonitorTasksThirdParty"
+    fields: tuple[str, ...] | dict[str, str] = ()
 
 
 @dataclass(frozen=True)
@@ -33,6 +47,21 @@ class TaskDeletion:
 
 def is_system_task(path: str) -> bool:
     return path.casefold().startswith("\\microsoft\\windows\\")
+
+
+def task_category(path: str, author: str = "") -> str:
+    if is_system_task(path):
+        return "MonitorTasksWindows"
+    parts = path.casefold().strip("\\").split("\\")
+    microsoft_author = author.strip().casefold()
+    if (
+        parts[0] in {"microsoft", "microsoft office", "microsoft edge"}
+        or parts[-1].startswith(("microsoftedge", "microsoft edge", "microsoft office", "office "))
+        or microsoft_author in {"microsoft", "microsoft corporation"}
+        or microsoft_author.startswith("microsoft\\")
+    ):
+        return "MonitorTasksMicrosoft"
+    return "MonitorTasksThirdParty"
 
 
 def _hresults(error: Exception) -> tuple[int, ...]:
@@ -80,6 +109,22 @@ def _path_parts(path: str) -> tuple[str, str]:
     return parent or "\\", name
 
 
+def _record_fields(fields: dict[str, str], parent: ET.Element | None, prefix: str, *, skip=()) -> None:
+    if parent is None:
+        return
+    counts: dict[str, int] = {}
+    for node in parent:
+        name = node.tag.rsplit("}", 1)[-1]
+        if name in skip:
+            continue
+        counts[name] = counts.get(name, 0) + 1
+        label = f"{prefix}{name}" + (f" [{counts[name]}]" if counts[name] > 1 else "")
+        if len(node):
+            _record_fields(fields, node, f"{label} / ")
+        else:
+            fields[label] = node.text or "задано"
+
+
 def _entry(task, path: str) -> TaskEntry:
     root = ET.fromstring(task.Xml)
     actions = root.find(_qualified("Actions"))
@@ -87,12 +132,19 @@ def _entry(task, path: str) -> TaskEntry:
         raise ValueError("Invalid task XML")
 
     display = []
-    for action in actions:
+    fields: dict[str, str] = {}
+    for index, action in enumerate(actions, 1):
+        suffix = "" if index == 1 else f" (действие {index})"
         kind = action.tag.rsplit("}", 1)[-1]
         if kind == "Exec":
             command = action.findtext(_qualified("Command"), "")
             arguments = action.findtext(_qualified("Arguments"), "")
             directory = action.findtext(_qualified("WorkingDirectory"), "")
+            fields["Команда" + suffix] = command or kind
+            if arguments:
+                fields["Аргументы" + suffix] = arguments
+            if directory:
+                fields["Рабочая папка" + suffix] = directory
             text = " ".join(part for part in (command, arguments) if part)
             if directory:
                 text += f" (Рабочая папка: {directory})"
@@ -100,6 +152,7 @@ def _entry(task, path: str) -> TaskEntry:
         else:
             identifier = action.findtext(_qualified("ClassId")) or action.get("id")
             display.append(f"{kind}: {identifier}" if identifier else kind)
+            fields["Команда" + suffix] = display[-1]
 
     definition = ET.Element("Definition")
     for name in ("Actions", "Triggers", "Principals", "Settings"):
@@ -114,7 +167,22 @@ def _entry(task, path: str) -> TaskEntry:
         definition.append(section)
     xml = ET.canonicalize(ET.tostring(definition, encoding="unicode"))
     enabled = int(bool(task.Enabled))
-    return TaskEntry("; ".join(display), stable_hash(f"{path}|{enabled}|{xml}"))
+    # Keep COM-1 fingerprints: only definition sections and Enabled, never runtime properties.
+    author = root.findtext(f"{_qualified('RegistrationInfo')}/{_qualified('Author')}", "")
+    fields["Состояние"] = "включено" if enabled else "отключено"
+    triggers = root.find(_qualified("Triggers"))
+    if triggers is not None:
+        for index, trigger in enumerate(triggers, 1):
+            label = "Триггер" if index == 1 else f"Триггер {index}"
+            kind = trigger.tag.rsplit("}", 1)[-1]
+            fields[label] = TRIGGER_LABELS.get(kind, kind)
+            _record_fields(fields, trigger, f"{label} / ")
+    _record_fields(fields, root.find(_qualified("Principals")), "Учётная запись / ")
+    _record_fields(fields, root.find(_qualified("Settings")), "Параметр / ", skip=("Enabled",))
+    return TaskEntry(
+        "; ".join(display), stable_hash(f"{path}|{enabled}|{xml}"), task_category(path, author),
+        fields,
+    )
 
 
 def _walk(folder, path: str, entries: dict[str, TaskEntry], errors: list[str]) -> None:

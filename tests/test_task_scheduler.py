@@ -73,6 +73,7 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(entry.command,
                          "example.exe alpha (Рабочая папка: C:\\Тест); ComHandler: {test-id}; next.exe")
         self.task.LastRunTime, self.task.NextRunTime, self.task.State = 9, 10, 4
+        self.task.LastTaskResult = 1
         self.task.Xml = xml(date="2026-12-01").replace("<Actions", "\n   <Actions")
         self.assertEqual(scan_tasks().entries[self.task.Path], entry)
         for definition, enabled in ((xml(argument="beta"), False), (xml(trigger="BootTrigger"), False), (xml(), True)):
@@ -260,3 +261,201 @@ class EngineTests(unittest.TestCase):
         updated, = engine.commit_review([item])
         self.assertEqual(updated.item_hash, "new-hash")
         self.assertEqual(self.store.load_allowed_denied()[1][self.key], "old-fingerprint")
+
+    def test_base_delete_keeps_failed_missing_and_unconfirmed_tasks(self):
+        system = "\\Microsoft\\Windows\\System"
+        hashes = {self.key: self.entry.fingerprint, system: self.entry.fingerprint}
+        self.store.save_task_baseline(hashes, migrate=True)
+        engine = MonitorEngine(self.store, self.paths)
+        self.scan_tasks.return_value = TaskSnapshot({self.key: self.entry, system: self.entry})
+        engine.monitor_tick()
+        request = ReviewItem(self.key, self.key, "task", "", "Modified", self.entry.fingerprint, False)
+        guarded = ReviewItem(system, system, "task", "", "Modified", self.entry.fingerprint, False)
+        self.assertEqual(engine.delete_base_task(guarded).state, "failed")
+        self.delete_task.assert_not_called()
+        for result in (TaskDeletion("failed", error="HRESULT 0x80070005"), TaskDeletion("missing")):
+            self.delete_task.return_value = result
+            self.assertEqual(engine.delete_base_task(request), result)
+            self.assertEqual(self.store.load_baselines()[2], hashes)
+        self.monotonic.return_value = 10
+        self.scan_tasks.return_value = TaskSnapshot({self.key: self.entry, system: self.entry})
+        engine.monitor_tick()
+        self.delete_task.return_value = TaskDeletion("deleted")
+        self.assertEqual(engine.delete_base_task(request).state, "deleted")
+        self.assertEqual(self.store.load_baselines()[2], {system: self.entry.fingerprint})
+        self.assertEqual(engine.delete_base_task(guarded, system_confirmed=True).state, "deleted")
+        self.delete_task.assert_called_with(system, self.entry.fingerprint, system_confirmed=True)
+        log = self.paths.log.read_text(encoding="utf-8")
+        self.assertIn("HRESULT 0x80070005 | FAILED", log)
+        self.assertIn("Задание удалено | SUCCESS", log)
+
+    def test_manual_delete_denies_identical_recreation(self):
+        fingerprint = self.entry.fingerprint
+        self.store.save_task_baseline({self.key: fingerprint}, migrate=True)
+        self.store.save_allowed_denied({self.key: fingerprint, "\\Other": "keep"}, {"\\Blocked": "keep"})
+        self.scan_tasks.return_value = TaskSnapshot({self.key: self.entry})
+        engine = MonitorEngine(self.store, self.paths)
+        self.assertEqual(engine.monitor_tick(), [])
+        request = ReviewItem(self.key, self.key, "task", "", "Modified", fingerprint, False)
+        engine.cancel_review([request])
+        original = {path: path.read_bytes() for path in (self.paths.base_tasks, self.paths.allowed, self.paths.denied)}
+        self.delete_task.return_value = TaskDeletion("failed", error="HRESULT 0x80070005")
+        self.assertEqual(engine.delete_base_task(request).state, "failed")
+        self.assertTrue(all(path.read_bytes() == contents for path, contents in original.items()))
+
+        self.delete_task.return_value = TaskDeletion("deleted")
+        self.assertEqual(engine.delete_base_task(request).state, "deleted")
+        self.assertEqual(self.store.load_baselines()[2], {})
+        self.assertEqual(self.store.load_allowed_denied(), ({"\\Other": "keep"}, {"\\Blocked": "keep", self.key: fingerprint}))
+        self.scan_tasks.return_value = TaskSnapshot({self.key: self.entry})
+        self.monotonic.return_value = 10
+        item, = engine.monitor_tick()
+        self.assertEqual((item.status, item.allowed), ("Denied item reappeared", False))
+
+        self.store.save_settings({"NotifyDeniedAgain": "0"})
+        engine.reload_all()
+        self.assertEqual(engine.monitor_tick(), [])
+        self.assertEqual(self.delete_task.call_count, 3)
+        self.delete_task.assert_called_with(self.key, fingerprint, system_confirmed=False)
+
+    def test_category_monitoring_does_not_change_base_or_delete(self):
+        from task_scanner import task_category
+
+        system = "\\microsoft\\WINDOWS\\Test"
+        office = "\\Microsoft\\Office\\Test"
+        edge = "\\MicrosoftEdgeUpdateTaskMachineCore"
+        third = "\\Vendor\\Test"
+        self.assertEqual(task_category("\\Custom\\Test", "Microsoft Corporation"), "MonitorTasksMicrosoft")
+        entries = {path: TaskEntry("example", path, task_category(path)) for path in (system, office, edge, third)}
+        self.assertEqual([entry.category for entry in entries.values()],
+                         ["MonitorTasksWindows", "MonitorTasksMicrosoft", "MonitorTasksMicrosoft", "MonitorTasksThirdParty"])
+        self.assertEqual(self.store.load_settings()["MonitorTasksWindows"], "1")
+        self.store.save_task_baseline({}, migrate=True)
+        self.store.save_settings({"MonitorTasksWindows": "0", "MonitorTasksMicrosoft": "0", "NotifyDeniedAgain": "0"})
+        self.store.save_allowed_denied({}, {edge: edge})
+        self.scan_tasks.return_value = TaskSnapshot(entries)
+        engine = MonitorEngine(self.store, self.paths)
+        self.assertEqual([item.key for item in engine.monitor_tick()], [third])
+        self.delete_task.assert_not_called()
+        self.assertEqual(self.store.load_baselines()[2], {})
+
+    def test_details_migration_diff_and_dismissal(self):
+        old = TaskEntry("old.exe", "v1", fields=("old.exe", "включено", "Logon", "-old"))
+        new = TaskEntry("new.exe", "v2", fields=("new.exe", "отключено", "Boot", "-new"))
+        later = TaskEntry("later.exe", "v3", fields=("later.exe", "отключено", "Boot", "-new"))
+        self.store.save_task_baseline({self.key: old.fingerprint}, migrate=True)
+        original = self.paths.base_tasks.read_bytes()
+        self.scan_tasks.return_value = TaskSnapshot({self.key: old})
+        engine = MonitorEngine(self.store, self.paths)
+        self.assertEqual(engine.monitor_tick(), [])
+        self.assertEqual(self.paths.base_tasks.with_suffix(".ini.pre-details.bak").read_bytes(), original)
+        self.scan_tasks.return_value = TaskSnapshot({self.key: new})
+        restarted = MonitorEngine(self.store, self.paths)
+        item, = restarted.monitor_tick()
+        expected = "Команда: old.exe → new.exe\nСостояние: включено → отключено\nТриггер: Logon → Boot\nПараметры запуска: -old → -new"
+        self.assertEqual(item.task_changes, expected)
+        self.assertIn(expected.replace("\n", "; "), self.paths.log.read_text(encoding="utf-8"))
+        restarted.cancel_review([item])
+        self.monotonic.return_value = 7200
+        self.assertEqual(restarted.monitor_tick(), [])
+        self.scan_tasks.return_value = TaskSnapshot({self.key: later})
+        self.monotonic.return_value += 10
+        self.assertEqual(restarted.monitor_tick()[0].item_hash, later.fingerprint)
+
+    def test_tab_filters_and_cancel_do_not_delete(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from gui import SettingsWindow
+
+        app = QApplication.instance() or QApplication(["tests", "-platform", "offscreen"])
+        system, edge, other = "\\Microsoft\\Windows\\Test", "\\MicrosoftEdgeUpdateTask", self.key
+        self.store.save_task_baseline({system: "s", other: "o", "\\Absent": "old"}, migrate=True)
+        entries = {system: TaskEntry("system.exe", "s", "MonitorTasksWindows"),
+                   other: TaskEntry("other.exe", "o", "MonitorTasksThirdParty")}
+        self.scan_tasks.return_value = TaskSnapshot(entries)
+        engine = MonitorEngine(self.store, self.paths)
+        engine.monitor_tick()
+        window = SettingsWindow(engine, self.store, self.paths, Mock(), Mock(), lambda: False)
+        self.addCleanup(window.close)
+        self.assertTrue(app)
+        table = window.base_tasks_table
+        self.assertEqual(table.horizontalHeaderItem(6).text(), "Категория")
+        self.assertEqual(table.horizontalHeader().visualIndex(6), table.horizontalHeader().visualIndex(2) + 1)
+        self.assertTrue(table.isColumnHidden(5))
+        self.assertEqual(table.rowCount(), 2)
+        self.assertEqual(window.task_status_label.text(), "Показано: 2 из 2")
+        # A newly allowed task appears even though it has no baseline row.
+        self.scan_tasks.return_value = TaskSnapshot({**entries, edge: TaskEntry("edge.exe", "e", "MonitorTasksMicrosoft")})
+        self.monotonic.return_value = 10
+        item, = engine.monitor_tick()
+        engine.commit_review([item])
+        window._refresh_task_status()
+        self.assertEqual(table.rowCount(), 3)
+        table.setCurrentItem(table.item(0, 4))
+        window.base_tasks_information.setText("old selection")
+        window.task_category_filter.setCurrentIndex(window.task_category_filter.findData("MonitorTasksMicrosoft"))
+        self.assertEqual(table.rowCount(), 1)
+        self.assertEqual(window.task_status_label.text(), "Показано: 1 из 3")
+        self.assertFalse(table.selectedItems())
+        self.assertNotEqual(window.base_tasks_information.text(), "old selection")
+        self.assertEqual(table.item(0, 4).text(), edge)
+        table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+        window.remove_checked_base_tasks()
+        original = self.store.load_allowed_denied()
+        window.cancel_remove_base_tasks()
+        window.confirm_remove_base_tasks()
+        self.delete_task.assert_not_called()
+        self.assertEqual(self.store.load_allowed_denied(), original)
+        table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+        window.remove_checked_base_tasks()
+        self.delete_task.return_value = TaskDeletion("failed", error="HRESULT 0x80070005")
+        window.confirm_remove_base_tasks()
+        self.assertIn("0x80070005", window.base_tasks_information.text())
+        self.assertEqual(table.rowCount(), 1)
+        self.assertEqual(self.store.load_allowed_denied(), original)
+        table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+        window.remove_checked_base_tasks()
+        self.delete_task.return_value = TaskDeletion("deleted")
+        window.confirm_remove_base_tasks()
+        self.assertEqual(table.rowCount(), 0)
+        self.delete_task.assert_called_with(edge, "e", system_confirmed=False)
+        self.assertNotIn(edge, self.store.load_baselines()[2])
+        self.assertNotIn(edge, window.allowed)
+        self.assertEqual(window.denied[edge], "e")
+        self.assertEqual(window.task_status_label.text(), "Показано: 0 из 2")
+        self.scan_tasks.return_value = TaskSnapshot({system: entries[system]}, ("partial",))
+        self.monotonic.return_value = 20
+        engine.monitor_tick()
+        window._refresh_task_status()
+        self.assertIn("Неполный снимок. Показано: 0 из 1 полученных", window.task_status_label.text())
+        window.task_category_filter.setCurrentIndex(0)
+        self.assertEqual(table.rowCount(), 1)
+        self.assertEqual(table.item(0, 4).text(), system)
+
+    def test_review_and_log_show_only_changed_xml_fields(self):
+        from task_scanner import _entry
+
+        def entry(args="/c exit 0", trigger="LogonTrigger", enabled=True):
+            definition = xml(argument=args, trigger=trigger).replace(
+                "<Hidden>true</Hidden>", f"<Hidden>true</Hidden><Enabled>{str(enabled).lower()}</Enabled>"
+            )
+            return _entry(SimpleNamespace(Xml=definition, Enabled=enabled), self.key)
+
+        original = entry()
+        for changed, expected in (
+            (entry(enabled=False), "Состояние: включено → отключено"),
+            (entry(args="/c exit 1"), "Аргументы: /c exit 0 → /c exit 1"),
+            (entry(trigger="BootTrigger"), "Триггер: при входе → при запуске системы"),
+        ):
+            with self.subTest(expected=expected):
+                self.store.save_task_baseline({self.key: original.fingerprint}, migrate=True, details={})
+                self.scan_tasks.return_value = TaskSnapshot({self.key: changed})
+                engine = MonitorEngine(self.store, self.paths)
+                engine._save_task_details(engine.base_tasks, {self.key: {original.fingerprint: original.fields}})
+                engine.reload_all()
+                item, = engine.monitor_tick()
+                self.assertNotEqual(original.fingerprint, changed.fingerprint)
+                self.assertEqual(item.task_changes, expected)
+                line = next(line for line in reversed(self.paths.log.read_text(encoding="utf-8").splitlines())
+                            if "DETECT_MODIFIED" in line)
+                self.assertEqual(line.split(" | ")[4], expected)

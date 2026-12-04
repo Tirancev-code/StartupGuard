@@ -9,6 +9,8 @@
 
 ## Запуск
 
+Файлы для Windows x64: [GitHub Release v1.0.0](https://github.com/Tirancev-code/StartupGuard/releases/tag/v1.0.0).
+
 1. Сверьте SHA-256 файла `StartupGuard-v1.0.0-win-x64.zip` с `SHA256SUMS.txt` (`Get-FileHash -Algorithm SHA256 .\StartupGuard-v1.0.0-win-x64.zip`).
 2. Распакуйте весь архив в папку с правом записи. Не переносите `StartupGuard.exe` отдельно от `_internal`.
 3. Запустите `StartupGuard.exe`. Windows запросит повышение прав. Настройки открываются через значок в области уведомлений.
@@ -22,6 +24,8 @@
 | Службы | 30 с | 5–300 с |
 
 Интервалы сохраняются в `Settings.ini` и применяются без перезапуска. Существующие значения не сбрасываются. Правила описаны в [Allowed_Denied_Rules.md](Allowed_Denied_Rules.md), статус приёмки — в [docs/STATUS.md](docs/STATUS.md).
+
+Дополнительно: [порядок разработки](DEVELOPMENT-WORKFLOW.md) и [технические заметки о планировщике](docs/TASK-003-NOTES.md).
 
 ## Сборка и тесты
 
@@ -39,3 +43,5 @@ py -3.13 -m PyInstaller --onedir --windowed --uac-admin --name StartupGuard --ve
 ## Авторство и лицензии
 
 StartupGuard основан на [Startup Monitor 64](https://github.com/sl2365/Startup-Monitor-64) автора **sl23 (sl2365)**. Лицензия проекта — [MIT](LICENSE). Условия поставки сторонних компонентов описаны в [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+[README исходного проекта](docs/UPSTREAM-README.md) сохранён для справки. Его ссылки на релизы и инструкции относятся к upstream, а не к StartupGuard.

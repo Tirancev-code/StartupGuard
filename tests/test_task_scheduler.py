@@ -289,6 +289,35 @@ class EngineTests(unittest.TestCase):
         self.assertIn("HRESULT 0x80070005 | FAILED", log)
         self.assertIn("Задание удалено | SUCCESS", log)
 
+    def test_manual_delete_denies_identical_recreation(self):
+        fingerprint = self.entry.fingerprint
+        self.store.save_task_baseline({self.key: fingerprint}, migrate=True)
+        self.store.save_allowed_denied({self.key: fingerprint, "\\Other": "keep"}, {"\\Blocked": "keep"})
+        self.scan_tasks.return_value = TaskSnapshot({self.key: self.entry})
+        engine = MonitorEngine(self.store, self.paths)
+        self.assertEqual(engine.monitor_tick(), [])
+        request = ReviewItem(self.key, self.key, "task", "", "Modified", fingerprint, False)
+        engine.cancel_review([request])
+        original = {path: path.read_bytes() for path in (self.paths.base_tasks, self.paths.allowed, self.paths.denied)}
+        self.delete_task.return_value = TaskDeletion("failed", error="HRESULT 0x80070005")
+        self.assertEqual(engine.delete_base_task(request).state, "failed")
+        self.assertTrue(all(path.read_bytes() == contents for path, contents in original.items()))
+
+        self.delete_task.return_value = TaskDeletion("deleted")
+        self.assertEqual(engine.delete_base_task(request).state, "deleted")
+        self.assertEqual(self.store.load_baselines()[2], {})
+        self.assertEqual(self.store.load_allowed_denied(), ({"\\Other": "keep"}, {"\\Blocked": "keep", self.key: fingerprint}))
+        self.scan_tasks.return_value = TaskSnapshot({self.key: self.entry})
+        self.monotonic.return_value = 10
+        item, = engine.monitor_tick()
+        self.assertEqual((item.status, item.allowed), ("Denied item reappeared", False))
+
+        self.store.save_settings({"NotifyDeniedAgain": "0"})
+        engine.reload_all()
+        self.assertEqual(engine.monitor_tick(), [])
+        self.assertEqual(self.delete_task.call_count, 3)
+        self.delete_task.assert_called_with(self.key, fingerprint, system_confirmed=False)
+
     def test_category_monitoring_does_not_change_base_or_delete(self):
         from task_scanner import task_category
 
@@ -372,15 +401,18 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(table.item(0, 4).text(), edge)
         table.item(0, 0).setCheckState(Qt.CheckState.Checked)
         window.remove_checked_base_tasks()
+        original = self.store.load_allowed_denied()
         window.cancel_remove_base_tasks()
         window.confirm_remove_base_tasks()
         self.delete_task.assert_not_called()
+        self.assertEqual(self.store.load_allowed_denied(), original)
         table.item(0, 0).setCheckState(Qt.CheckState.Checked)
         window.remove_checked_base_tasks()
         self.delete_task.return_value = TaskDeletion("failed", error="HRESULT 0x80070005")
         window.confirm_remove_base_tasks()
         self.assertIn("0x80070005", window.base_tasks_information.text())
         self.assertEqual(table.rowCount(), 1)
+        self.assertEqual(self.store.load_allowed_denied(), original)
         table.item(0, 0).setCheckState(Qt.CheckState.Checked)
         window.remove_checked_base_tasks()
         self.delete_task.return_value = TaskDeletion("deleted")
@@ -388,6 +420,8 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(table.rowCount(), 0)
         self.delete_task.assert_called_with(edge, "e", system_confirmed=False)
         self.assertNotIn(edge, self.store.load_baselines()[2])
+        self.assertNotIn(edge, window.allowed)
+        self.assertEqual(window.denied[edge], "e")
         self.assertEqual(window.task_status_label.text(), "Показано: 0 из 2")
         self.scan_tasks.return_value = TaskSnapshot({system: entries[system]}, ("partial",))
         self.monotonic.return_value = 20

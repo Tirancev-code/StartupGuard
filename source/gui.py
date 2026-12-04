@@ -3244,6 +3244,7 @@ class SettingsWindow(QDialog):
         pending = self.pending_base_task_removals.copy()
         self.cancel_remove_base_tasks()
         results = []
+        deleted = False
         for key, fingerprint in pending.items():
             item = ReviewItem(key, key, "task", "", "Modified", fingerprint, False)
             system = is_system_task(key)
@@ -3251,6 +3252,7 @@ class SettingsWindow(QDialog):
                 results.append(f"{key}: отменено")
                 continue
             result = self.engine.delete_base_task(item, system_confirmed=system)
+            deleted |= result.state == "deleted"
             reason = result.error or {
                 "deleted": "задание удалено", "missing": "задание отсутствует; запись сохранена",
                 "changed": "задание изменилось; запись сохранена", "failed": "не удалось удалить задание",
@@ -3258,6 +3260,8 @@ class SettingsWindow(QDialog):
             results.append(f"{key}: {reason}")
         if results:
             self.base_tasks_information.setText("\n".join(results))
+        if deleted:
+            self.refresh_decision_lists()
         self._populate_base_tasks_table()
 
     def cancel_remove_base_tasks(self) -> None:

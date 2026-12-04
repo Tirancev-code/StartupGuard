@@ -802,7 +802,22 @@ class MonitorEngine:
                 self.log("REMOVE_TASK", "task", item.key, result.error, "FAILED")
                 return result
             result = self._remove_task(item, system_confirmed=system_confirmed, manual=True)
-            if result.state == "deleted" and item.key in self.base_tasks:
+            if result.state != "deleted":
+                return result
+
+            self.task_dismissed.pop(item.key, None)
+            try:
+                allowed, denied = self.store.load_allowed_denied()
+                allowed.pop(item.key, None)
+                denied[item.key] = current.fingerprint
+                self.store.save_allowed_denied(allowed, denied)
+            except OSError as error:
+                detail = f"Задание удалено, но не удалось обновить списки решений: {type(error).__name__}"
+                self.log("REMOVE_TASK", "task", item.key, detail, "WARNING")
+                return TaskDeletion("deleted", error=detail)
+            self.allowed, self.denied = allowed, denied
+
+            if item.key in self.base_tasks:
                 baseline = self.base_tasks.copy()
                 baseline.pop(item.key)
                 try:

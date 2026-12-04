@@ -24,6 +24,9 @@ STATES = {
     5: "Возобновляется", 6: "Приостанавливается", 7: "Приостановлена",
 }
 SERVICE_FIELDS = ("Тип запуска", "Путь", "Учётная запись")
+USER_SERVICE = 0x40
+USER_SERVICE_INSTANCE = 0x80
+USER_SERVICE_BITS = USER_SERVICE | USER_SERVICE_INSTANCE
 START_MODES = {"auto": (2, False), "delayed": (2, True), "manual": (3, False), "disabled": (4, False)}
 SERVICE_ACTIONS = {
     "start": "Запустить", "stop": "Остановить", "restart": "Перезапустить",
@@ -43,10 +46,11 @@ class ServiceEntry:
     account: str
     delayed: bool = False
     accepts_stop: bool = False
+    service_type: int = 0
 
     @property
     def key(self) -> str:
-        return SERVICE_PREFIX + quote(self.name.casefold(), safe=" -_.$")
+        return service_key(self.name)
 
     @property
     def start_label(self) -> str:
@@ -58,14 +62,30 @@ class ServiceEntry:
 
     @property
     def fingerprint(self) -> str:
-        return stable_hash(json.dumps((self.name.casefold(), self.start_type, self.delayed, self.command, self.account),
+        return self.fingerprint_for(self.name)
+
+    def fingerprint_for(self, name: str) -> str:
+        return stable_hash(json.dumps((name.casefold(), self.start_type, self.delayed, self.command, self.account),
                                       ensure_ascii=False))
+
+    @property
+    def template_name(self) -> str:
+        if self.service_type & USER_SERVICE_INSTANCE:
+            match = re.fullmatch(r"(.+)_[0-9a-f]+", self.name.casefold())
+            if match:
+                return match[1]
+        return ""
 
 
 @dataclass(frozen=True)
 class ServiceSnapshot:
     entries: dict[str, ServiceEntry]
     errors: tuple[str, ...] = ()
+    unreadable_user_services: tuple[tuple[str, str], ...] = ()
+
+
+def service_key(name: str) -> str:
+    return SERVICE_PREFIX + quote(name.casefold(), safe=" -_.$")
 
 
 def service_category(command: str) -> str:
@@ -118,34 +138,54 @@ def _diagnostic(target: str, error: Exception) -> str:
 
 def _entry(api, handle, name: str, title: str, state: int) -> ServiceEntry:
     service_type, start, _error, command, _group, _tag, _dependencies, account, _title = api.QueryServiceConfig(handle)
-    if not service_type & api.SERVICE_WIN32 or service_type & 0x0F:
+    if not service_type & (api.SERVICE_WIN32 | USER_SERVICE_BITS) or service_type & 0x0F:
         raise ValueError("Not a Win32 service")
     delayed = start == api.SERVICE_AUTO_START and bool(
         api.QueryServiceConfig2(handle, api.SERVICE_CONFIG_DELAYED_AUTO_START_INFO)
     )
-    return ServiceEntry(name, title, service_category(command), start, state, command, account or "", delayed)
+    return ServiceEntry(name, title, service_category(command), start, state, command, account or "", delayed,
+                        service_type=service_type)
 
 
 def scan_services() -> ServiceSnapshot:
     entries = {}
     errors = []
+    unreadable = []
     try:
         api = _api()
-        with _handle(api, api.OpenSCManager(None, None, api.SC_MANAGER_ENUMERATE_SERVICE)) as manager:
-            for status in api.EnumServicesStatusEx(manager, api.SERVICE_WIN32, api.SERVICE_STATE_ALL):
-                if not status["ServiceType"] & api.SERVICE_WIN32 or status["ServiceType"] & 0x0F:
+        mask = api.SERVICE_WIN32 | USER_SERVICE_BITS
+        with _handle(api, api.OpenSCManager(None, None, api.SC_MANAGER_ENUMERATE_SERVICE | api.SC_MANAGER_CONNECT)) as manager:
+            for status in api.EnumServicesStatusEx(manager, mask, api.SERVICE_STATE_ALL):
+                if not status["ServiceType"] & mask or status["ServiceType"] & 0x0F:
                     continue
                 name = status["ServiceName"]
                 try:
                     with _handle(api, api.OpenService(manager, name, api.SERVICE_QUERY_CONFIG)) as handle:
                         entry = _entry(api, handle, name, status["DisplayName"], status["CurrentState"])
-                        entry = replace(entry, accepts_stop=bool(status.get("ControlsAccepted", 0) & 1))
+                        # The runtime type can supply the instance bit absent in QueryServiceConfig.
+                        entry = replace(entry, accepts_stop=bool(status.get("ControlsAccepted", 0) & 1),
+                                        service_type=entry.service_type | (status["ServiceType"] & USER_SERVICE_BITS))
                         entries[entry.key] = entry
                 except Exception as error:
-                    errors.append(_diagnostic(name, error))
+                    detail = _diagnostic(name, error)
+                    errors.append(detail)
+                    if status["ServiceType"] & USER_SERVICE_BITS:
+                        unreadable.append((name, detail))
+            names = {entry.name.casefold() for entry in entries.values()}
+            for name in sorted({entry.template_name for entry in entries.values()} - names - {""}):
+                try:
+                    with _handle(api, api.OpenService(manager, name, api.SERVICE_QUERY_CONFIG | api.SERVICE_QUERY_STATUS)) as handle:
+                        kind, state, *_ = api.QueryServiceStatus(handle)
+                        entry = _entry(api, handle, name, name, state)
+                        if kind & USER_SERVICE_INSTANCE or entry.service_type & USER_SERVICE_BITS != USER_SERVICE:
+                            raise ValueError("Not a user service template")
+                        entries[entry.key] = entry
+                except Exception as error:
+                    # Missing template means no cross-LUID trust; the instance still gets reviewed.
+                    unreadable.append((name, _diagnostic(name, error)))
     except Exception as error:
         errors.append(_diagnostic("SCM", error))
-    return ServiceSnapshot(entries, tuple(errors))
+    return ServiceSnapshot(entries, tuple(errors), tuple(dict(unreadable).items()))
 
 
 def action_available(entry: ServiceEntry, action: str) -> bool:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import sys
 import threading
@@ -16,6 +17,7 @@ from app_info import APP_NAME
 from config_store import ConfigStore, Paths
 from engine import MonitorEngine
 from gui import ApplicationUI, apply_theme
+from logon_task import launched_at_logon
 
 
 SINGLE_INSTANCE_MUTEX = (
@@ -95,8 +97,9 @@ class MonitorBridge(QObject):
 
 
 class StartupMonitorApp:
-    def __init__(self, qt_app: QApplication) -> None:
+    def __init__(self, qt_app: QApplication, *, defer_reviews: bool = False) -> None:
         self.qt_app = qt_app
+        self.defer_reviews = defer_reviews
         self.paths = Paths.create()
         self.store = ConfigStore(self.paths)
         self.engine = MonitorEngine(
@@ -128,6 +131,8 @@ class StartupMonitorApp:
             self.is_monitoring_paused,
             self.submit_service_work,
             self.worker_wake.set,
+            defer_reviews=defer_reviews,
+            on_pending_changed=self._pending_changed,
         )
 
         self.bridge.on_review = self.ui.enqueue_review
@@ -168,7 +173,8 @@ class StartupMonitorApp:
             delay = None if self.paused_event.is_set() else self.engine.next_monitor_delay()
             if delay == 0:
                 try:
-                    items = self.engine.monitor_tick(scan_startup=self.engine.startup_scan_due())
+                    items = self.engine.monitor_tick(scan_startup=self.engine.startup_scan_due(),
+                                                     defer_review=self.defer_reviews)
                     if items:
                         self.bridge.review_detected.emit(items)
                 except Exception as exc:
@@ -180,6 +186,13 @@ class StartupMonitorApp:
     def submit_service_work(self, job, callback) -> None:
         self.worker_jobs.put((job, callback))
         self.worker_wake.set()
+
+    def _pending_changed(self, count: int, notify: bool = False) -> None:
+        self.pending_action.setText(f"Ожидающие проверки ({count})")
+        self.pending_action.setEnabled(count > 0)
+        if notify:
+            self.tray.showMessage(APP_NAME, f"Обнаружены изменения. Ожидающие проверки: {count}.",
+                                  QSystemTrayIcon.MessageIcon.Information)
 
     def _start_tray(self) -> None:
         icon = QIcon(str(self.paths.icon)) if self.paths.icon.exists() else self.qt_app.style().standardIcon(self.qt_app.style().StandardPixmap.SP_ComputerIcon)
@@ -195,6 +208,12 @@ class StartupMonitorApp:
             self.ui.show_settings
         )
         menu.addAction(settings_action)
+
+        if self.defer_reviews:
+            self.pending_action = menu.addAction("Ожидающие проверки (0)")
+            self.pending_action.setEnabled(False)
+            self.pending_action.triggered.connect(self.ui.open_pending_reviews)
+            self.tray.messageClicked.connect(self.ui.open_pending_reviews)
 
         open_folder_action = QAction(
             "Открыть папку приложения",
@@ -317,9 +336,12 @@ def main() -> int:
         ctypes.windll.user32.MessageBoxW(None, "Требуются права администратора.", APP_NAME, 0x10)
         return 1
 
+    defer_reviews = launched_at_logon()
     mutex_handle = acquire_single_instance_mutex()
 
     if mutex_handle is None:
+        if defer_reviews:
+            return 0
         ctypes.windll.user32.MessageBoxW(
             None,
             "StartupGuard уже запущен.",
@@ -339,9 +361,12 @@ def main() -> int:
         qt_app.installTranslator(qt_translator)
 
     try:
-        app = StartupMonitorApp(qt_app)
+        app = StartupMonitorApp(qt_app, defer_reviews=defer_reviews)
         return app.run()
     except Exception as exc:
+        if defer_reviews:
+            logging.exception("Не удалось запустить StartupGuard из задания автозапуска")
+            return 1
         QMessageBox.critical(
             None,
             APP_NAME,

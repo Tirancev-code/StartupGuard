@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 from config_store import ConfigStore, Paths
 from engine import MonitorEngine
-from logon_task import LogonState, _logon_task
+from logon_task import LOGON_ARGUMENT, LogonState, _logon_task, launched_at_logon
 from service_scanner import ServiceSnapshot
 from task_scanner import TASK_NS, TaskSnapshot, _entry
 
@@ -22,6 +22,7 @@ MOVED = r"D:\Tools\StartupGuard\StartupGuard.exe"
 def registered(executable=EXE, *, enabled=True, description="StartupGuard", arguments=""):
     actions = Mock()
     actions.Item.return_value.Path = executable
+    actions.Item.return_value.Arguments = arguments
     return SimpleNamespace(Path=TASK, Enabled=enabled, Definition=SimpleNamespace(Actions=actions), Xml=f"""
         <Task xmlns="{TASK_NS}">
           <RegistrationInfo><Description>{description}</Description></RegistrationInfo>
@@ -50,7 +51,8 @@ class SchedulerTests(TestCase):
 
         def register(name, definition, *_args):
             self.assertEqual(name, NAME)
-            self.task = registered(definition.Actions.Create.return_value.Path)
+            action = definition.Actions.Create.return_value
+            self.task = registered(action.Path, arguments=action.Arguments)
             return self.task
 
         def delete(name, flags):
@@ -87,6 +89,7 @@ class SchedulerTests(TestCase):
         self.assertEqual(self.definition.Triggers.Create.return_value.UserId, SID)
         self.definition.Actions.Create.assert_called_once_with(0)
         self.assertEqual(self.definition.Actions.Create.return_value.Path, EXE)
+        self.assertEqual(self.definition.Actions.Create.return_value.Arguments, LOGON_ARGUMENT)
         self.assertEqual(self.definition.Actions.Create.return_value.WorkingDirectory, r"C:\Program Files\StartupGuard")
         self.assertEqual(_logon_task(MOVED, None), LogonState(True, EXE))
         self.assertEqual(_logon_task(MOVED, True), LogonState(True))
@@ -95,6 +98,26 @@ class SchedulerTests(TestCase):
         self.assertEqual(_logon_task(MOVED, False), LogonState())
         self.folder.DeleteTask.assert_called_once_with(NAME, 0)
         self.assertIsNone(self.saved_receipt)
+
+    def test_existing_owned_task_requires_explicit_upgrade(self):
+        self.task = registered()
+        self.saved_receipt = (TASK, _entry(self.task, TASK).fingerprint)
+        self.assertEqual(_logon_task(EXE, None), LogonState(True, update_needed=True))
+        self.folder.RegisterTaskDefinition.assert_not_called()
+        self.assertEqual(_logon_task(EXE, True), LogonState(True))
+        self.folder.RegisterTaskDefinition.assert_called_once_with(NAME, self.definition, 4, SID, None, 3, None)
+
+    def test_logon_marker_requires_an_enabled_verified_current_task(self):
+        with patch("sys.argv", [EXE]), patch("logon_task.logon_task") as scheduler:
+            self.assertFalse(launched_at_logon())
+            scheduler.assert_not_called()
+        with patch("sys.argv", [EXE, LOGON_ARGUMENT]), patch("logon_task.logon_task") as scheduler:
+            for state in (LogonState(), LogonState(True, EXE), LogonState(True, error="changed"),
+                          LogonState(True, update_needed=True)):
+                scheduler.return_value = state
+                self.assertFalse(launched_at_logon())
+            scheduler.return_value = LogonState(True)
+            self.assertTrue(launched_at_logon())
 
     def test_external_changes_and_same_name_collision_are_not_overwritten_or_deleted(self):
         self.task = registered()

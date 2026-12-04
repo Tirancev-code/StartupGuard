@@ -18,6 +18,7 @@ _LOGON_TRIGGER = 9
 _EXEC_ACTION = 0
 _RUNLEVEL_HIGHEST = 1
 _CREATE, _UPDATE = 2, 4
+LOGON_ARGUMENT = "--startupguard-logon"
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class LogonState:
     enabled: bool = False
     old_path: str = ""
     error: str = ""
+    update_needed: bool = False
 
 
 def _process_sid(pid: int | None = None) -> str:
@@ -115,6 +117,7 @@ def _definition(service, sid: str, executable: str):
     definition.Triggers.Create(_LOGON_TRIGGER).UserId = sid
     action = definition.Actions.Create(_EXEC_ACTION)
     action.Path = executable
+    action.Arguments = LOGON_ARGUMENT
     action.WorkingDirectory = ntpath.dirname(executable)
     return definition
 
@@ -124,6 +127,13 @@ def logon_task(enabled: bool | None = None) -> LogonState:
     if not getattr(sys, "frozen", False):
         return LogonState(error="Автозапуск доступен только в собранном StartupGuard.exe.")
     return _logon_task(str(Path(sys.executable).absolute()), enabled)
+
+
+def launched_at_logon() -> bool:
+    if sys.argv[1:] != [LOGON_ARGUMENT]:
+        return False
+    state = logon_task()
+    return state.enabled and not (state.error or state.old_path or state.update_needed)
 
 
 def _logon_task(executable: str, enabled: bool | None) -> LogonState:
@@ -160,12 +170,14 @@ def _configure(dispatch, path: str, sid: str, executable: str, enabled: bool | N
         entry = _registered_entry(task, path)
         if read_receipt() != (path, entry.fingerprint):
             return LogonState(bool(task.Enabled), error="Задание изменено или создано извне. StartupGuard не будет его заменять или удалять.")
-        old_path = task.Definition.Actions.Item(1).Path
+        action = task.Definition.Actions.Item(1)
+        old_path = action.Path
         moved = ntpath.normcase(old_path) != ntpath.normcase(executable)
-        state = LogonState(bool(task.Enabled), old_path if moved else "")
+        state = LogonState(bool(task.Enabled), old_path if moved else "",
+                           update_needed=action.Arguments != LOGON_ARGUMENT)
     if enabled is None:
         return state
-    if task is not None and enabled and state.enabled and not state.old_path:
+    if task is not None and enabled and state.enabled and not (state.old_path or state.update_needed):
         return state
 
     definition = _definition(service, sid, executable) if enabled else None

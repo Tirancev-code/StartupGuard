@@ -70,7 +70,7 @@ class ScannerTests(TestCase):
         ]
         self.api.OpenService.side_effect = lambda _manager, name, _access: "handle" if name == "Example" else self.denied()
         snapshot = scan_services()
-        self.api.EnumServicesStatusEx.assert_called_once_with("manager", 48, 3)
+        self.api.EnumServicesStatusEx.assert_called_once_with("manager", 0xF0, 3)
         self.assertEqual(self.api.OpenService.call_args_list, [call("manager", "Example", 1), call("manager", "Restricted", 1)])
         self.assertEqual(snapshot.errors, ("Restricted: код Windows 5",))
         entry, = snapshot.entries.values()
@@ -81,6 +81,19 @@ class ScannerTests(TestCase):
     @staticmethod
     def denied():
         raise AccessDenied("synthetic secret")
+
+    def test_scan_resolves_missing_template_via_scm(self):
+        self.api.EnumServicesStatusEx.return_value = [
+            dict(ServiceName="Example_ab12", DisplayName="Instance", ServiceType=0xe0, CurrentState=4)
+        ]
+        self.api.OpenService.side_effect = lambda _manager, name, _access: name
+        self.api.QueryServiceConfig.side_effect = lambda handle: (0x60, *self.config[1:])
+        self.api.QueryServiceStatus.return_value = (0x60, 1, 0, 0, 0, 0, 0)
+        snapshot = scan_services()
+        self.assertEqual({e.name: e.service_type for e in snapshot.entries.values()},
+                         {"Example_ab12": 0xe0, "example": 0x60})
+        self.assertEqual(snapshot.errors, ())
+        self.api.OpenService.assert_called_with("manager", "example", 5)
 
     def test_disable_changes_only_start_type_after_confirmation_and_recheck(self):
         entry = ServiceEntry("Example", "", "MonitorServicesWindows", 2, 4, self.config[3], "LocalSystem")
@@ -161,6 +174,43 @@ class MonitorTests(TestCase):
 
     def snapshot(self, *services, errors=()):
         self.scan_services.return_value = ServiceSnapshot({entry.key: entry for entry in services}, errors)
+
+    def test_luid_requires_trusted_template_and_previous_exact_config(self):
+        template = replace(self.base, service_type=0x60)
+        old = replace(template, name="Example_ab12", service_type=0xe0)
+        new = replace(old, name="Example_cd34", state=4)
+        denied = replace(template, name="Example_eeff", service_type=0xe0)
+        self.store.save_service_baseline({template.key: template.fingerprint}, {})
+        allowed_map, denied_map = {old.key: old.fingerprint}, {denied.key: denied.fingerprint}
+        self.store.save_allowed_denied(allowed_map, denied_map)
+
+        def detect(*entries):
+            self.snapshot(*entries)
+            return {item.key for item in MonitorEngine(self.store, self.paths).monitor_tick()}
+
+        self.assertEqual(detect(template, new), set())
+        for change in (dict(command="other.exe"), dict(start_type=2), dict(delayed=True),
+                       dict(account="Other"), dict(service_type=0x20)):
+            self.assertEqual(detect(template, replace(new, **change)), {new.key})
+        self.assertEqual(detect(new), {new.key})
+        self.assertEqual(detect(replace(template, command="changed"), new), {new.key, template.key})
+        self.assertEqual(detect(template, denied), {denied.key})
+        self.assertEqual(self.store.load_allowed_denied(), (allowed_map, denied_map))
+
+    def test_new_and_unreadable_user_services_are_not_added_to_baseline(self):
+        template = replace(self.base, service_type=0x60)
+        instance = replace(template, name="Example_ab12", service_type=0xe0)
+        self.snapshot(template, instance)
+        engine = MonitorEngine(self.store, self.paths)
+        self.assertEqual({i.key for i in engine.monitor_tick()}, {template.key, instance.key})
+        self.assertNotIn(template.key, engine.base_services)
+        self.scan_services.return_value = ServiceSnapshot({}, ("Access denied",), ((instance.name, "Access denied"),))
+        self.monotonic.return_value = 120
+        item, = engine.monitor_tick()
+        self.assertTrue(item.informational)
+        engine.commit_review([item])
+        self.perform_action.assert_not_called()
+        self.assertEqual(self.store.load_allowed_denied(), ({}, {}))
 
     def test_baseline_polling_changes_and_persistent_allow(self):
         self.snapshot(self.base)

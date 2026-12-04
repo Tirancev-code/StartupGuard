@@ -42,12 +42,65 @@ from PySide6.QtWidgets import (
 
 from app_info import (
     APP_AUTHOR,
+    APP_COPYRIGHT,
+    APP_DESCRIPTION,
     APP_GITHUB_URL,
     APP_LICENSE,
     APP_NAME,
     APP_VERSION,
     BUILD_DATE,
 )
+
+ITEM_TYPE_LABELS = {
+    "Registry": "Реестр",
+    "File": "Файл",
+    "Folder": "Папка",
+    "Task": "Задание",
+    "Gui": "Интерфейс",
+    "Application": "Приложение",
+    "Engine": "Модуль контроля",
+}
+REVIEW_STATUS_LABELS = {
+    "New": "Новая запись",
+    "Changed": "Изменена",
+    "Modified": "Изменена",
+    "Denied item reappeared": "Запрещённая запись появилась снова",
+    "Denied item recreated": "Запрещённая запись создана заново",
+    "Denied rule matched": "Подходит под запрещающее правило",
+}
+LOG_EVENT_LABELS = {
+    "DETECT_NEW": "Новая запись",
+    "DETECT_MODIFIED": "Изменение",
+    "DETECT_DENIED_RULE": "Запрещающее правило",
+    "DETECT_DENIED_REAPPEARED": "Появилась снова",
+    "DETECT_RECREATED": "Запись создана заново",
+    "REVIEW_CANCEL": "Проверка отменена",
+    "REVIEW_ALLOW": "Запись разрешена",
+    "REMOVE_FILE": "Удаление файла",
+    "REMOVE_REGISTRY": "Удаление из реестра",
+    "REMOVE_TASK": "Удаление задания",
+    "SETTINGS": "Настройки",
+    "MONITORING": "Контроль",
+    "SHUTDOWN": "Завершение работы",
+    "MONITOR_ERROR": "Ошибка контроля",
+}
+LOG_STATUS_LABELS = {
+    "NEW_ITEM": "Новая запись",
+    "DENIED_RULE_MATCHED": "Подходит под запрет",
+    "DENIED_ITEM_REAPPEARED": "Появилась снова",
+    "DENIED_ITEM_RECREATED": "Создана заново",
+    "ALLOWED_ITEM_MODIFIED": "Разрешённая запись изменена",
+    "BASELINE_ITEM_MODIFIED": "Исходная запись изменена",
+    "AUTO_DELETE": "Автоматическое удаление",
+    "SUPPRESSED_60_MINUTES": "Отложено на 60 минут",
+    "SUCCESS": "Успешно",
+    "FAILED": "Ошибка",
+    "WARNING": "Предупреждение",
+}
+
+
+def _decision_list_label(name: str) -> str:
+    return {"Allowed": "Разрешённые", "Denied": "Запрещённые"}[name]
 from config_store import (
     DEFAULT_LOCATIONS,
     ConfigStore,
@@ -69,86 +122,86 @@ from scanners import REGISTRY_TARGETS
 NUMERIC_OPTIONS = (
     (
         "MonitorTime",
-        "Monitor interval (ms)",
-        "Monitor interval",
+        "Интервал проверки (мс)",
+        "Интервал проверки",
         "3000",
         1500,
         60000,
-        "Range: 1500–60000 ms "
-        "(1.5 seconds–60 seconds)",
+        "Диапазон: 1500–60 000 мс "
+        "(1,5–60 секунд)",
     ),
     (
         "MonitorTimeTasks",
-        "Task scan interval (ms)",
-        "Task scan interval",
+        "Интервал проверки задач (мс)",
+        "Интервал проверки задач",
         "60000",
         10000,
         3600000,
-        "Range: 10000–3600000 ms "
-        "(10 seconds–1 hour)",
+        "Диапазон: 10 000–3 600 000 мс "
+        "(от 10 секунд до 1 часа)",
     ),
     (
         "ReviewWindowWidth",
-        "Review window width",
-        "Review window width",
+        "Ширина окна проверки",
+        "Ширина окна проверки",
         "700",
         400,
         1600,
-        "Range: 400–1600 pixels",
+        "Диапазон: 400–1600 пикселей",
     ),
     (
         "ReviewWindowHeight",
-        "Review window height",
-        "Review window height",
+        "Высота окна проверки",
+        "Высота окна проверки",
         "450",
         200,
         900,
-        "Range: 200–900 pixels",
+        "Диапазон: 200–900 пикселей",
     ),
 )
 
 CHECKBOX_OPTIONS = (
     (
         "ClearLogOnStart",
-        "Clear log on start",
+        "Очищать журнал при запуске",
         False,
-        "Creates a new empty log file each time "
-        "Startup Monitor starts.",
+        "Создаёт новый пустой журнал при каждом "
+        "запуске StartupGuard.",
     ),
     (
         "PersistentBaseline",
-        "Create persistent baseline",
+        "Сохранять исходный список",
         True,
-        "Creates a baseline of existing startup "
-        "items on the first run to reduce false alerts.",
+        "При первом запуске запоминает существующие записи "
+        "автозагрузки, чтобы избежать ложных уведомлений.",
     ),
     (
         "MonitorTasks",
-        "Monitor scheduled tasks",
+        "Контролировать задания планировщика",
         True,
-        "Includes Windows scheduled tasks in "
-        "startup monitoring.",
+        "Проверяет задания планировщика Windows "
+        "вместе с другими записями автозагрузки.",
     ),
     (
         "Registry",
-        "Monitor Registry locations",
+        "Контролировать разделы реестра",
         True,
-        "Monitors configured Registry startup "
-        "locations for new or modified entries.",
+        "Ищет новые или изменённые записи автозагрузки "
+        "в указанных разделах реестра.",
     ),
     (
         "DefaultCheckReviewItems",
-        "Review items selected by default",
+        "Разрешение новых записей по умолчанию",
         True,
-        "New items shown in the Review window "
-        "are selected for approval by default.",
+        "В окне проверки новые записи по умолчанию "
+        "отмечены для разрешения.",
     ),
     (
         "NotifyDeniedAgain",
-        "Review denied items again",
+        "Повторно спрашивать о запрещённых записях",
         True,
-        "Shows returning denied items in the Review "
-        "window instead of deleting them automatically.",
+        "Показывает вновь появившиеся запрещённые записи "
+        "в окне проверки вместо автоматического удаления.",
     ),
 )
 
@@ -378,18 +431,25 @@ class ReviewDialog(QDialog):
         self.on_cancel = on_cancel
         self.completed = False
 
-        self.setWindowTitle("Startup Monitor - Review")
+        self.setWindowTitle("StartupGuard — Проверка")
         self.resize(max(600, width), max(320, height))
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
 
         layout = QVBoxLayout(self)
-        title = QLabel("New or changed startup items were detected.")
+        title = QLabel("Обнаружены новые или изменённые записи автозагрузки.")
         title.setStyleSheet("font-weight: bold; font-size: 11pt;")
         layout.addWidget(title)
-        layout.addWidget(QLabel("Tick an item to allow it. Unticked items will be denied and removed."))
+        instructions = QLabel(
+            "Отметьте записи, которые нужно разрешить. "
+            "Неотмеченные записи будут запрещены и удалены."
+        )
+        instructions.setWordWrap(True)
+        layout.addWidget(instructions)
 
         self.table = QTableWidget(len(items), 5)
-        self.table.setHorizontalHeaderLabels(["Allow", "Name", "Type", "Status", "Path / Command"])
+        self.table.setHorizontalHeaderLabels(
+            ["Разрешить", "Имя", "Тип", "Статус", "Путь или команда"]
+        )
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
@@ -415,7 +475,7 @@ class ReviewDialog(QDialog):
             else:
                 display_type = item.item_type.strip().title()
 
-            type_item = QTableWidgetItem(display_type)
+            type_item = QTableWidgetItem(ITEM_TYPE_LABELS.get(display_type, display_type))
             type_item.setForeground(
                 item_type_colour(
                     display_type,
@@ -424,7 +484,9 @@ class ReviewDialog(QDialog):
             )
             self.table.setItem(row, 2, type_item)
 
-            self.table.setItem(row, 3, QTableWidgetItem(item.status))
+            self.table.setItem(
+                row, 3, QTableWidgetItem(REVIEW_STATUS_LABELS.get(item.status, item.status))
+            )
             self.table.setItem(row, 4, QTableWidgetItem(item.detail))
 
         self.table.resizeColumnsToContents()
@@ -433,25 +495,25 @@ class ReviewDialog(QDialog):
 
         buttons = QHBoxLayout()
 
-        select_all_button = QPushButton("Select All")
+        select_all_button = QPushButton("Выбрать всё")
         select_all_button.clicked.connect(self.select_all_items)
         buttons.addWidget(select_all_button)
 
-        select_none_button = QPushButton("Select None")
+        select_none_button = QPushButton("Снять выделение")
         select_none_button.clicked.connect(self.select_no_items)
         buttons.addWidget(select_none_button)
 
-        export_button = QPushButton("Export")
+        export_button = QPushButton("Экспорт")
         export_button.clicked.connect(self.export_report)
         buttons.addWidget(export_button)
 
         buttons.addStretch()
 
-        cancel_button = QPushButton("Cancel")
+        cancel_button = QPushButton("Отмена")
         cancel_button.clicked.connect(self.cancel_review)
         buttons.addWidget(cancel_button)
 
-        apply_button = QPushButton("Apply")
+        apply_button = QPushButton("Применить")
         apply_button.clicked.connect(self.apply_review)
         buttons.addWidget(apply_button)
 
@@ -474,9 +536,10 @@ class ReviewDialog(QDialog):
     def export_report(self) -> None:
         filename, _selected_filter = QFileDialog.getSaveFileName(
             self,
-            "Export Review Report",
+            "Экспорт отчёта о проверке",
             "StartupMonitor_Review.ini",
-            "INI files (*.ini);;All files (*.*)",
+            "Файлы INI (*.ini);;Все файлы (*.*)",
+            options=QFileDialog.Option.DontUseNativeDialog,
         )
 
         if not filename:
@@ -556,15 +619,15 @@ class ReviewDialog(QDialog):
         except OSError as error:
             QMessageBox.critical(
                 self,
-                "Export Failed",
-                f"The report could not be exported.\n\n{error}",
+                "Ошибка экспорта",
+                f"Не удалось экспортировать отчёт.\n\n{error}",
             )
             return
 
         QMessageBox.information(
             self,
-            "Startup Monitor",
-            f"Review report exported successfully.\n\n{filename}",
+            "StartupGuard",
+            f"Отчёт о проверке экспортирован.\n\n{filename}",
         )
 
     def apply_review(self) -> None:
@@ -609,7 +672,7 @@ class SettingsWindow(QDialog):
         self.on_toggle_monitoring = on_toggle_monitoring
         self.is_monitoring_paused = is_monitoring_paused
 
-        self.setWindowTitle("Startup Monitor - Settings")
+        self.setWindowTitle("StartupGuard — Настройки")
         self.resize(920, 640)
         self.setAttribute(
             Qt.WidgetAttribute.WA_DeleteOnClose,
@@ -659,7 +722,7 @@ class SettingsWindow(QDialog):
 
         footer = QHBoxLayout()
 
-        open_button = QPushButton("Settings Folder")
+        open_button = QPushButton("Папка настроек")
         open_button.clicked.connect(self.open_app_folder)
         footer.addWidget(open_button)
 
@@ -670,7 +733,7 @@ class SettingsWindow(QDialog):
         footer.addWidget(self.monitoring_button)
 
         self.monitoring_status_label = QLabel(
-            "Monitoring Paused"
+            "Контроль приостановлен"
         )
         self.monitoring_status_label.setStyleSheet(
             "QLabel {"
@@ -686,11 +749,11 @@ class SettingsWindow(QDialog):
 
         footer.addStretch()
 
-        close_button = QPushButton("Close")
+        close_button = QPushButton("Закрыть")
         close_button.clicked.connect(self.close)
         footer.addWidget(close_button)
 
-        apply_button = QPushButton("Apply")
+        apply_button = QPushButton("Применить")
         apply_button.clicked.connect(self.apply_changes)
         footer.addWidget(apply_button)
 
@@ -779,7 +842,7 @@ class SettingsWindow(QDialog):
 
             row += 1
 
-        theme_label = QLabel("Theme")
+        theme_label = QLabel("Тема")
 
         theme_widget = QWidget()
         theme_layout = QHBoxLayout(theme_widget)
@@ -806,7 +869,11 @@ class SettingsWindow(QDialog):
             "Dark",
             "System",
         ):
-            button = QRadioButton(theme_name)
+            button = QRadioButton({
+                "Light": "Светлая",
+                "Dark": "Тёмная",
+                "System": "Системная",
+            }[theme_name])
             button.setChecked(
                 theme_name == selected_theme
             )
@@ -828,14 +895,14 @@ class SettingsWindow(QDialog):
 
         row += 1
 
-        reset_button = QPushButton("Reset to Defaults")
+        reset_button = QPushButton("Восстановить настройки по умолчанию")
         reset_button.clicked.connect(
             self.reset_options_to_defaults
         )
 
         reset_description = QLabel(
-            "Restores all Options and the default Locations. "
-            "Changes are saved only when Apply is clicked."
+            "Восстанавливает все настройки и исходные области контроля. "
+            "Изменения сохраняются только после нажатия «Применить»."
         )
         reset_description.setWordWrap(True)
 
@@ -856,7 +923,7 @@ class SettingsWindow(QDialog):
         row += 1
         layout.setRowStretch(row, 1)
 
-        tabs.addTab(tab, "Options")
+        tabs.addTab(tab, "Настройки")
 
     def reset_options_to_defaults(self) -> None:
         for (
@@ -1082,7 +1149,7 @@ class SettingsWindow(QDialog):
 
         self.location_table = QTableWidget(0, 3)
         self.location_table.setHorizontalHeaderLabels(
-            ["Enabled", "Location Path", "Type"]
+            ["Включено", "Путь", "Тип"]
         )
         self._configure_action_table(
             self.location_table
@@ -1107,19 +1174,19 @@ class SettingsWindow(QDialog):
 
         buttons = QHBoxLayout()
 
-        add_folder_button = QPushButton("Add Folder")
+        add_folder_button = QPushButton("Добавить папку")
         add_folder_button.clicked.connect(self.add_folder)
         buttons.addWidget(add_folder_button)
 
-        add_registry_button = QPushButton("Add Registry Path")
+        add_registry_button = QPushButton("Добавить раздел реестра")
         add_registry_button.clicked.connect(self.add_registry_path)
         buttons.addWidget(add_registry_button)
 
-        toggle_button = QPushButton("Enable / Disable")
+        toggle_button = QPushButton("Включить / выключить")
         toggle_button.clicked.connect(self.toggle_selected_locations)
         buttons.addWidget(toggle_button)
 
-        remove_button = QPushButton("Remove")
+        remove_button = QPushButton("Удалить")
         remove_button.clicked.connect(self.request_remove_locations)
         buttons.addWidget(remove_button)
 
@@ -1137,7 +1204,7 @@ class SettingsWindow(QDialog):
 
         self.pending_location_removals: List[tuple[str, str]] = []
 
-        tabs.addTab(tab, "Locations")
+        tabs.addTab(tab, "Области контроля")
 
     @staticmethod
     def _create_remove_button_row(
@@ -1149,13 +1216,13 @@ class SettingsWindow(QDialog):
         buttons = QHBoxLayout()
 
         if add_callback is not None:
-            add_button = QPushButton("Add")
+            add_button = QPushButton("Добавить")
             add_button.clicked.connect(
                 add_callback
             )
             buttons.addWidget(add_button)
 
-        remove_button = QPushButton("Remove")
+        remove_button = QPushButton("Удалить")
         remove_button.clicked.connect(
             remove_callback
         )
@@ -1184,11 +1251,11 @@ class SettingsWindow(QDialog):
         table = QTableWidget(0, 5)
         table.setHorizontalHeaderLabels(
             [
-                "Select",
+                "Выбор",
                 "#",
-                "Type",
-                "Item / Path",
-                "Saved fingerprint",
+                "Тип",
+                "Запись / путь",
+                "Сохранённый отпечаток",
             ]
         )
 
@@ -1197,10 +1264,10 @@ class SettingsWindow(QDialog):
         table.horizontalHeader().setStretchLastSection(
             True
         )
-        table.setColumnWidth(0, 45)
+        table.setColumnWidth(0, 60)
         table.setColumnWidth(1, 45)
         table.setColumnWidth(2, 85)
-        table.setColumnWidth(3, 525)
+        table.setColumnWidth(3, 455)
 
         table.customContextMenuRequested.connect(
             context_menu_callback
@@ -1236,9 +1303,10 @@ class SettingsWindow(QDialog):
         populate_callback: Callable[[], None],
         log_action: str,
     ) -> None:
+        decision_list_label = _decision_list_label(list_name)
         dialog = QDialog(self)
         dialog.setWindowTitle(
-            f"Add {list_name} Rule"
+            f"Добавить правило в список «{decision_list_label}»"
         )
         dialog.setMinimumWidth(620)
 
@@ -1246,14 +1314,14 @@ class SettingsWindow(QDialog):
         layout.setSpacing(12)
 
         warning = QLabel(
-            "<b>WARNING:</b> Rules apply automatically to "
-            "future detections.<br><br>"
-            "Allowed rules can suppress security review of "
-            "matching items. Denied rules can cause matching "
-            "items to be removed depending on your Denied "
-            "notification and Review settings.<br><br>"
-            "Only create a rule when you understand exactly "
-            "what it will match."
+            "<b>ВНИМАНИЕ:</b> правила автоматически применяются "
+            "к новым обнаруженным записям.<br><br>"
+            "Разрешающие правила могут отключать запрос на проверку "
+            "подходящих записей. Запрещающие правила могут привести "
+            "к удалению подходящих записей в зависимости от настроек "
+            "повторного запроса и проверки.<br><br>"
+            "Создавайте правило только тогда, когда точно знаете, "
+            "к каким записям оно будет применяться."
         )
         warning.setWordWrap(True)
 
@@ -1287,19 +1355,18 @@ class SettingsWindow(QDialog):
 
         layout.addWidget(warning)
 
-        type_label = QLabel("Rule type:")
+        type_label = QLabel("Тип правила:")
         layout.addWidget(type_label)
 
         rule_type = QComboBox()
-        rule_type.addItems(
-            [
-                "File name equals",
-                "Registry value equals",
-                "Registry value name starts with",
-                "Scheduled task name equals",
-                "Scheduled task name starts with",
-            ]
-        )
+        for key, label in (
+            ("File name equals", "Точное имя файла"),
+            ("Registry value equals", "Точное имя значения реестра"),
+            ("Registry value name starts with", "Начало имени значения реестра"),
+            ("Scheduled task name equals", "Точное имя задания планировщика"),
+            ("Scheduled task name starts with", "Начало имени задания планировщика"),
+        ):
+            rule_type.addItem(label, key)
         layout.addWidget(rule_type)
 
         description = QLabel()
@@ -1368,8 +1435,8 @@ class SettingsWindow(QDialog):
         buttons = QHBoxLayout()
         buttons.addStretch()
 
-        cancel_button = QPushButton("Cancel")
-        add_button = QPushButton("Add")
+        cancel_button = QPushButton("Отмена")
+        add_button = QPushButton("Добавить")
 
         buttons.addWidget(cancel_button)
         buttons.addWidget(add_button)
@@ -1377,19 +1444,19 @@ class SettingsWindow(QDialog):
         layout.addLayout(buttons)
 
         def update_rule_fields() -> None:
-            selected = rule_type.currentText()
+            selected = rule_type.currentData()
 
             primary_edit.clear()
             secondary_edit.clear()
 
             if selected == "File name equals":
                 description.setText(
-                    "Matches files only. The filename must "
-                    "match exactly, although matching is not "
-                    "case-sensitive."
+                    "Применяется только к файлам. Имя файла должно "
+                    "совпадать полностью; регистр букв "
+                    "не учитывается."
                 )
                 primary_label.setText(
-                    "Exact filename:"
+                    "Точное имя файла:"
                 )
                 primary_edit.setPlaceholderText(
                     "Dropbox.exe"
@@ -1401,19 +1468,19 @@ class SettingsWindow(QDialog):
                 secondary_edit.setEnabled(False)
 
                 example.setText(
-                    "Example: Dropbox.exe\n"
-                    "Does not match DropboxHelper.exe or "
+                    "Пример: Dropbox.exe\n"
+                    "Не подходит для DropboxHelper.exe или "
                     "MyDropbox.exe."
                 )
 
             elif selected == "Registry value equals":
                 description.setText(
-                    "Matches one exact registry value inside "
-                    "one exact registry key. Changes to that "
-                    "value's data will still match this rule."
+                    "Применяется к одному значению в указанном "
+                    "разделе реестра. Правило продолжает действовать "
+                    "при изменении данных этого значения."
                 )
                 primary_label.setText(
-                    "Registry key:"
+                    "Раздел реестра:"
                 )
                 primary_edit.setPlaceholderText(
                     "HKLM\\System\\CurrentControlSet\\"
@@ -1421,7 +1488,7 @@ class SettingsWindow(QDialog):
                 )
 
                 secondary_label.setText(
-                    "Exact value name:"
+                    "Точное имя значения:"
                 )
                 secondary_edit.setPlaceholderText(
                     "PendingFileRenameOperations"
@@ -1429,8 +1496,8 @@ class SettingsWindow(QDialog):
                 secondary_edit.setEnabled(True)
 
                 example.setText(
-                    "Recommended for a known registry value "
-                    "whose contents legitimately change."
+                    "Подходит для известного значения реестра, "
+                    "данные которого могут меняться штатно."
                 )
 
             elif (
@@ -1438,12 +1505,12 @@ class SettingsWindow(QDialog):
                 == "Registry value name starts with"
             ):
                 description.setText(
-                    "Matches registry value names beginning "
-                    "with the specified text, but ONLY inside "
-                    "the exact registry key entered below."
+                    "Применяется к значениям, чьи имена начинаются "
+                    "с указанного текста, и ТОЛЬКО внутри "
+                    "указанного ниже раздела реестра."
                 )
                 primary_label.setText(
-                    "Registry key:"
+                    "Раздел реестра:"
                 )
                 primary_edit.setPlaceholderText(
                     "HKLM\\Software\\Microsoft\\Windows\\"
@@ -1451,7 +1518,7 @@ class SettingsWindow(QDialog):
                 )
 
                 secondary_label.setText(
-                    "Value name starts with:"
+                    "Начало имени значения:"
                 )
                 secondary_edit.setPlaceholderText(
                     "msedge_cleanup_"
@@ -1459,9 +1526,9 @@ class SettingsWindow(QDialog):
                 secondary_edit.setEnabled(True)
 
                 example.setText(
-                    "Example: msedge_cleanup_ matches changing "
-                    "Edge cleanup value names only within the "
-                    "registry key specified above."
+                    "Пример: msedge_cleanup_ подходит для меняющихся "
+                    "имён значений очистки Edge только в указанном "
+                    "выше разделе реестра."
                 )
 
             elif (
@@ -1469,10 +1536,10 @@ class SettingsWindow(QDialog):
                 == "Scheduled task name equals"
             ):
                 description.setText(
-                    "Matches one exact scheduled-task name."
+                    "Применяется к одному заданию с указанным именем."
                 )
                 primary_label.setText(
-                    "Exact task name:"
+                    "Точное имя задания:"
                 )
                 primary_edit.setPlaceholderText(
                     "\\Microsoft\\Windows\\ExampleTask"
@@ -1484,18 +1551,18 @@ class SettingsWindow(QDialog):
                 secondary_edit.setEnabled(False)
 
                 example.setText(
-                    "Use this when the scheduled-task name "
-                    "does not change."
+                    "Используйте, если имя задания "
+                    "не меняется."
                 )
 
             else:
                 description.setText(
-                    "Matches scheduled-task names beginning "
-                    "with the specified text. Use the narrowest "
-                    "prefix possible."
+                    "Применяется к заданиям, имена которых начинаются "
+                    "с указанного текста. Используйте как можно "
+                    "более точный префикс."
                 )
                 primary_label.setText(
-                    "Task name starts with:"
+                    "Начало имени задания:"
                 )
                 primary_edit.setPlaceholderText(
                     "\\Microsoft\\Windows\\Example"
@@ -1507,11 +1574,11 @@ class SettingsWindow(QDialog):
                 secondary_edit.setEnabled(False)
 
                 example.setText(
-                    "Avoid broad task-name prefixes."
+                    "Избегайте слишком общих префиксов."
                 )
 
         def create_rule() -> None:
-            selected = rule_type.currentText()
+            selected = rule_type.currentData()
 
             primary = primary_edit.text().strip()
             secondary = secondary_edit.text().strip()
@@ -1527,11 +1594,11 @@ class SettingsWindow(QDialog):
                 ):
                     QMessageBox.warning(
                         dialog,
-                        "Invalid File Rule",
+                        "Неверное правило для файла",
                         (
-                            "Enter a filename only, for example:\n\n"
+                            "Введите только имя файла, например:\n\n"
                             "Dropbox.exe\n\n"
-                            "Do not enter a path or use '='."
+                            "Не вводите путь и не используйте знак «=»."
                         ),
                     )
                     return
@@ -1566,12 +1633,12 @@ class SettingsWindow(QDialog):
                 ):
                     QMessageBox.warning(
                         dialog,
-                        "Invalid Registry Rule",
+                        "Неверное правило для реестра",
                         (
-                            "Enter an exact HKLM or HKCU "
-                            "registry key.\n\n"
-                            "Do not include a value name, "
-                            "'|', or '='."
+                            "Введите точный путь к разделу "
+                            "реестра HKLM или HKCU.\n\n"
+                            "Не указывайте имя значения и не используйте "
+                            "знаки «|» и «=»."
                         ),
                     )
                     return
@@ -1583,11 +1650,11 @@ class SettingsWindow(QDialog):
                 ):
                     QMessageBox.warning(
                         dialog,
-                        "Invalid Registry Rule",
+                        "Неверное правило для реестра",
                         (
-                            "Enter a non-empty registry "
-                            "value name or prefix.\n\n"
-                            "Do not use '|' or '='."
+                            "Введите имя значения реестра "
+                            "или его начало.\n\n"
+                            "Не используйте знаки «|» и «=»."
                         ),
                     )
                     return
@@ -1620,10 +1687,10 @@ class SettingsWindow(QDialog):
                 ):
                     QMessageBox.warning(
                         dialog,
-                        "Invalid Task Rule",
+                        "Неверное правило для задания",
                         (
-                            "Enter a non-empty task name.\n\n"
-                            "Do not use '='."
+                            "Введите имя задания.\n\n"
+                            "Не используйте знак «=»."
                         ),
                     )
                     return
@@ -1640,11 +1707,11 @@ class SettingsWindow(QDialog):
                 ):
                     QMessageBox.warning(
                         dialog,
-                        "Invalid Task Rule",
+                        "Неверное правило для задания",
                         (
-                            "Enter a non-empty task-name "
-                            "prefix.\n\n"
-                            "Do not use '='."
+                            "Введите начало имени "
+                            "задания.\n\n"
+                            "Не используйте знак «=»."
                         ),
                     )
                     return
@@ -1667,10 +1734,10 @@ class SettingsWindow(QDialog):
             if existing_key is not None:
                 QMessageBox.information(
                     dialog,
-                    "Startup Monitor",
+                    "StartupGuard",
                     (
-                        "That rule already exists in the "
-                        f"{list_name} list."
+                        "Это правило уже есть в списке "
+                        f"«{decision_list_label}»."
                     ),
                 )
                 return
@@ -1700,11 +1767,11 @@ class SettingsWindow(QDialog):
             if opposite_key is not None:
                 QMessageBox.warning(
                     dialog,
-                    "Conflicting Rule",
+                    "Конфликт правил",
                     (
-                        "The same rule already exists in the "
-                        f"{opposite_name} list.\n\n"
-                        "Remove that rule first."
+                        "Такое же правило уже есть в списке "
+                        f"«{_decision_list_label(opposite_name)}».\n\n"
+                        "Сначала удалите это правило."
                     ),
                 )
                 return
@@ -1729,7 +1796,7 @@ class SettingsWindow(QDialog):
             populate_callback()
             dialog.accept()
 
-        rule_type.currentTextChanged.connect(
+        rule_type.currentIndexChanged.connect(
             update_rule_fields
         )
         cancel_button.clicked.connect(
@@ -1775,7 +1842,7 @@ class SettingsWindow(QDialog):
         self.allowed_table.setSortingEnabled(True)
         self.pending_allowed_removals: List[str] = []
 
-        tabs.addTab(tab, "Allowed")
+        tabs.addTab(tab, "Разрешённые")
 
     @staticmethod
     def _populate_decision_table(
@@ -1836,7 +1903,8 @@ class SettingsWindow(QDialog):
             else:
                 item_type = "File"
 
-            type_item = QTableWidgetItem(item_type)
+            type_item = QTableWidgetItem(ITEM_TYPE_LABELS[item_type])
+            type_item.setData(Qt.ItemDataRole.UserRole, item_type)
             type_item.setForeground(
                 item_type_colour(
                     item_type,
@@ -1895,6 +1963,7 @@ class SettingsWindow(QDialog):
         confirmation: QWidget,
         confirmation_label: QLabel,
     ) -> Optional[List[str]]:
+        decision_list_label = _decision_list_label(list_name)
         keys = self._checked_column_values(
             table,
             3,
@@ -1903,22 +1972,22 @@ class SettingsWindow(QDialog):
         if not keys:
             QMessageBox.information(
                 self,
-                "Startup Monitor",
-                f"Tick one or more {list_name} items to remove.",
+                "StartupGuard",
+                f"Отметьте записи для удаления из списка «{decision_list_label}».",
             )
             return None
 
         if len(keys) == 1:
             confirmation_label.setText(
-                "Confirm removal of this entry from "
-                f"the {list_name} list?\n"
+                "Удалить эту запись из списка "
+                f"«{decision_list_label}»?\n"
                 f"{keys[0]}"
             )
         else:
             confirmation_label.setText(
-                "Confirm removal of these "
-                f"{len(keys)} entries from "
-                f"the {list_name} list?"
+                "Удалить отмеченные записи "
+                f"({len(keys)}) из списка "
+                f"«{decision_list_label}»?"
             )
 
         confirmation.setVisible(True)
@@ -2022,7 +2091,7 @@ class SettingsWindow(QDialog):
         if row < 0:
             QMessageBox.information(
                 self,
-                "Startup Monitor",
+                "StartupGuard",
                 no_selection_message,
             )
             return
@@ -2043,7 +2112,7 @@ class SettingsWindow(QDialog):
         self._copy_table_value(
             self.allowed_table,
             3,
-            "Select an Allowed item first.",
+            "Сначала выберите разрешённую запись.",
         )
 
     def _open_file_location(
@@ -2065,8 +2134,8 @@ class SettingsWindow(QDialog):
         except OSError as error:
             QMessageBox.critical(
                 self,
-                "Startup Monitor",
-                f"The location could not be opened.\n\n{error}",
+                "StartupGuard",
+                f"Не удалось открыть расположение.\n\n{error}",
             )
 
     def _open_registry_location(
@@ -2109,9 +2178,9 @@ class SettingsWindow(QDialog):
         ):
             QMessageBox.information(
                 self,
-                "Startup Monitor",
-                "This item does not contain a registry "
-                "location that can be opened.",
+                "StartupGuard",
+                "В этой записи нет раздела реестра, "
+                "который можно открыть.",
             )
             return
 
@@ -2135,8 +2204,8 @@ class SettingsWindow(QDialog):
         except OSError as error:
             QMessageBox.critical(
                 self,
-                "Startup Monitor",
-                f"RegEdit could not be opened.\n\n{error}",
+                "StartupGuard",
+                f"Не удалось открыть редактор реестра.\n\n{error}",
             )
 
     def _open_task_scheduler(self) -> None:
@@ -2150,8 +2219,8 @@ class SettingsWindow(QDialog):
         except OSError as error:
             QMessageBox.critical(
                 self,
-                "Startup Monitor",
-                f"Task Scheduler could not be opened.\n\n{error}",
+                "StartupGuard",
+                f"Не удалось открыть планировщик заданий.\n\n{error}",
             )
 
     def go_to_allowed_item(self) -> None:
@@ -2166,18 +2235,18 @@ class SettingsWindow(QDialog):
         if type_item is None or key_item is None:
             return
 
-        item_type = type_item.text()
+        item_type = type_item.data(Qt.ItemDataRole.UserRole)
         target = key_item.text()
 
         if item_type == "File":
             if target.startswith(RULE_FILE_NAME):
                 QMessageBox.information(
                     self,
-                    "Startup Monitor",
+                    "StartupGuard",
                     (
-                        "This Allowed rule contains only a "
-                        "filename, not a folder path, so there "
-                        "is no specific location to open."
+                        "В разрешающем правиле указано только имя файла, "
+                        "а не путь к папке, поэтому открыть "
+                        "расположение невозможно."
                     ),
                 )
                 return
@@ -2207,10 +2276,10 @@ class SettingsWindow(QDialog):
         if type_item is None or path_item is None:
             return
 
-        if type_item.text() == "File":
+        if type_item.data(Qt.ItemDataRole.UserRole) == "File":
             self._open_file_location(path_item.text())
 
-        elif type_item.text() == "Registry":
+        elif type_item.data(Qt.ItemDataRole.UserRole) == "Registry":
             self._open_registry_location(path_item.text())
 
     def go_to_base_task_item(self) -> None:
@@ -2257,23 +2326,23 @@ class SettingsWindow(QDialog):
 
         menu = QMenu(self)
 
-        remove_action = menu.addAction("Remove")
+        remove_action = menu.addAction("Удалить")
 
         move_to_denied_action = None
 
         if move_to_denied_callback is not None:
             move_to_denied_action = menu.addAction(
-                "Move to Denied"
+                "Перенести в запрещённые"
             )
 
-        refresh_action = menu.addAction("Refresh")
-        copy_action = menu.addAction("Copy Path")
+        refresh_action = menu.addAction("Обновить")
+        copy_action = menu.addAction("Копировать путь")
 
         go_to_action = None
 
         if go_to_callback is not None:
             menu.addSeparator()
-            go_to_action = menu.addAction("Go to...")
+            go_to_action = menu.addAction("Перейти…")
 
         remove_action.setEnabled(clicked_index.isValid())
         copy_action.setEnabled(clicked_index.isValid())
@@ -2352,7 +2421,7 @@ class SettingsWindow(QDialog):
         self.denied_table.setSortingEnabled(True)
         self.pending_denied_removals: List[str] = []
 
-        tabs.addTab(tab, "Denied")
+        tabs.addTab(tab, "Запрещённые")
 
     def _populate_denied_table(self) -> None:
         self._populate_decision_table(
@@ -2411,7 +2480,7 @@ class SettingsWindow(QDialog):
         self._copy_table_value(
             self.denied_table,
             3,
-            "Select a Denied item first.",
+            "Сначала выберите запрещённую запись.",
         )
 
     def show_denied_context_menu(self, position) -> None:
@@ -2444,12 +2513,12 @@ class SettingsWindow(QDialog):
         table = QTableWidget(0, 6)
         table.setHorizontalHeaderLabels(
             [
-                "Select",
+                "Выбор",
                 "#",
-                "Name",
-                "Type",
-                "Location / Path",
-                "Hash",
+                "Имя",
+                "Тип",
+                "Расположение / путь",
+                "Хеш",
             ]
         )
 
@@ -2459,10 +2528,10 @@ class SettingsWindow(QDialog):
             True
         )
 
-        table.setColumnWidth(0, 45)
+        table.setColumnWidth(0, 60)
         table.setColumnWidth(1, 45)
         table.setColumnWidth(2, 180)
-        table.setColumnWidth(3, 55)
+        table.setColumnWidth(3, 70)
         table.setColumnWidth(4, 415)
 
         table.customContextMenuRequested.connect(
@@ -2516,7 +2585,7 @@ class SettingsWindow(QDialog):
             tuple[str, str]
         ] = []
 
-        tabs.addTab(tab, "Base Startup")
+        tabs.addTab(tab, "Автозагрузка")
 
     def _populate_base_startup_table(self) -> None:
         (
@@ -2553,7 +2622,7 @@ class SettingsWindow(QDialog):
             self._add_base_table_row(
                 self.base_startup_table,
                 number,
-                value_name or "(Default)",
+                value_name or "(По умолчанию)",
                 "Registry",
                 key,
                 value,
@@ -2626,7 +2695,7 @@ class SettingsWindow(QDialog):
             QTableWidgetItem(name),
         )
 
-        type_item = QTableWidgetItem(item_type)
+        type_item = QTableWidgetItem(ITEM_TYPE_LABELS[item_type])
         type_item.setForeground(
             item_type_colour(
                 item_type,
@@ -2683,7 +2752,7 @@ class SettingsWindow(QDialog):
         information: QLabel,
     ) -> None:
         information.setText(
-            "Location/Path:"
+            "Расположение / путь:"
         )
 
     @staticmethod
@@ -2701,7 +2770,7 @@ class SettingsWindow(QDialog):
             return
 
         information.setText(
-            f"Location/Path: {path_item.text()}"
+            f"Расположение / путь: {path_item.text()}"
         )
 
     def show_base_startup_path(
@@ -2720,8 +2789,8 @@ class SettingsWindow(QDialog):
         if not items:
             QMessageBox.information(
                 self,
-                "Startup Monitor",
-                "Tick one or more Base Startup items to remove.",
+                "StartupGuard",
+                "Отметьте записи автозагрузки, которые нужно удалить из списка.",
             )
             return
 
@@ -2729,15 +2798,15 @@ class SettingsWindow(QDialog):
 
         if len(items) == 1:
             self.base_startup_confirmation_label.setText(
-                "Confirm removal of this entry from "
-                "the Base Startup list?\n"
+                "Удалить эту запись из списка "
+                "«Автозагрузка»?\n"
                 f"{items[0][0]}"
             )
         else:
             self.base_startup_confirmation_label.setText(
-                "Confirm removal of these "
-                f"{len(items)} entries from "
-                "the Base Startup list?"
+                "Удалить отмеченные записи "
+                f"({len(items)}) из списка "
+                "«Автозагрузка»?"
             )
 
         self.base_startup_confirmation.setVisible(True)
@@ -2804,7 +2873,7 @@ class SettingsWindow(QDialog):
         self._copy_table_value(
             self.base_startup_table,
             4,
-            "Select a Base Startup item first.",
+            "Сначала выберите запись автозагрузки.",
         )
 
     def move_base_startup_to_denied(self) -> None:
@@ -2885,28 +2954,28 @@ class SettingsWindow(QDialog):
 
         if len(items) == 1:
             message = (
-                "Move this Base Startup item to Denied?\n\n"
+                "Перенести эту запись автозагрузки в список «Запрещённые»?\n\n"
                 f"{items[0][0]}\n\n"
-                "It will be removed from the baseline and "
-                "added to the Denied list.\n\n"
-                "If it is detected again, Startup Monitor may "
-                "remove it according to your Denied and Review "
-                "settings."
+                "Запись будет исключена из исходного списка и "
+                "добавлена в список «Запрещённые».\n\n"
+                "Если запись появится снова, StartupGuard может "
+                "удалить её в зависимости от настроек "
+                "повторного запроса и проверки."
             )
         else:
             message = (
-                f"Move these {len(items)} Base Startup items "
-                "to Denied?\n\n"
-                "They will be removed from the baseline and "
-                "added to the Denied list.\n\n"
-                "If they are detected again, Startup Monitor may "
-                "remove them according to your Denied and Review "
-                "settings."
+                f"Перенести отмеченные записи автозагрузки ({len(items)}) "
+                "в список «Запрещённые»?\n\n"
+                "Записи будут исключены из исходного списка и "
+                "добавлены в список «Запрещённые».\n\n"
+                "Если записи появятся снова, StartupGuard может "
+                "удалить их в зависимости от настроек "
+                "повторного запроса и проверки."
             )
 
         selected_button = QMessageBox.question(
             self,
-            "Move to Denied",
+            "Перенести в запрещённые",
             message,
             QMessageBox.StandardButton.Yes
             | QMessageBox.StandardButton.No,
@@ -3015,7 +3084,7 @@ class SettingsWindow(QDialog):
 
         self.pending_base_task_removals: List[str] = []
 
-        tabs.addTab(tab, "Base Tasks")
+        tabs.addTab(tab, "Планировщик")
 
     def _populate_base_tasks_table(self) -> None:
         (
@@ -3078,8 +3147,8 @@ class SettingsWindow(QDialog):
         if not keys:
             QMessageBox.information(
                 self,
-                "Startup Monitor",
-                "Tick one or more Base Tasks to remove.",
+                "StartupGuard",
+                "Отметьте задания, которые нужно удалить из исходного списка.",
             )
             return
 
@@ -3087,15 +3156,15 @@ class SettingsWindow(QDialog):
 
         if len(keys) == 1:
             self.base_tasks_confirmation_label.setText(
-                "Confirm removal of this task from "
-                "the Base Tasks list?\n"
+                "Удалить это задание из списка "
+                "«Планировщик»?\n"
                 f"{keys[0]}"
             )
         else:
             self.base_tasks_confirmation_label.setText(
-                "Confirm removal of these "
-                f"{len(keys)} tasks from "
-                "the Base Tasks list?"
+                "Удалить отмеченные задания "
+                f"({len(keys)}) из списка "
+                "«Планировщик»?"
             )
 
         self.base_tasks_confirmation.setVisible(True)
@@ -3153,7 +3222,7 @@ class SettingsWindow(QDialog):
         self._copy_table_value(
             self.base_tasks_table,
             4,
-            "Select a Base Task first.",
+            "Сначала выберите задание планировщика.",
         )
 
     def move_base_tasks_to_denied(self) -> None:
@@ -3222,28 +3291,28 @@ class SettingsWindow(QDialog):
 
         if len(items) == 1:
             message = (
-                "Move this Base Task to Denied?\n\n"
+                "Перенести это задание в список «Запрещённые»?\n\n"
                 f"{items[0][0]}\n\n"
-                "It will be removed from the baseline and "
-                "added to the Denied list.\n\n"
-                "If it is detected again, Startup Monitor may "
-                "remove it according to your Denied and Review "
-                "settings."
+                "Задание будет исключено из исходного списка и "
+                "добавлено в список «Запрещённые».\n\n"
+                "Если задание появится снова, StartupGuard может "
+                "удалить его в зависимости от настроек "
+                "повторного запроса и проверки."
             )
         else:
             message = (
-                f"Move these {len(items)} Base Tasks "
-                "to Denied?\n\n"
-                "They will be removed from the baseline and "
-                "added to the Denied list.\n\n"
-                "If they are detected again, Startup Monitor may "
-                "remove them according to your Denied and Review "
-                "settings."
+                f"Перенести отмеченные задания ({len(items)}) "
+                "в список «Запрещённые»?\n\n"
+                "Задания будут исключены из исходного списка и "
+                "добавлены в список «Запрещённые».\n\n"
+                "Если задания появятся снова, StartupGuard может "
+                "удалить их в зависимости от настроек "
+                "повторного запроса и проверки."
             )
 
         selected_button = QMessageBox.question(
             self,
-            "Move to Denied",
+            "Перенести в запрещённые",
             message,
             QMessageBox.StandardButton.Yes
             | QMessageBox.StandardButton.No,
@@ -3312,12 +3381,12 @@ class SettingsWindow(QDialog):
         self.log_table.setHorizontalHeaderLabels(
             [
                 "#",
-                "Timestamp",
-                "Event",
-                "Type",
-                "Key",
-                "Detail",
-                "Status",
+                "Дата и время",
+                "Событие",
+                "Тип",
+                "Ключ",
+                "Подробности",
+                "Статус",
             ]
         )
         self.log_table.setSelectionBehavior(
@@ -3336,11 +3405,11 @@ class SettingsWindow(QDialog):
 
         self.log_table.setColumnWidth(0, 45)
         self.log_table.setColumnWidth(1, 120)
-        self.log_table.setColumnWidth(2, 110)
-        self.log_table.setColumnWidth(3, 75)
+        self.log_table.setColumnWidth(2, 156)
+        self.log_table.setColumnWidth(3, 110)
         self.log_table.setColumnWidth(4, 170)
-        self.log_table.setColumnWidth(5, 300)
-        self.log_table.setColumnWidth(6, 90)
+        self.log_table.setColumnWidth(5, 220)
+        self.log_table.setColumnWidth(6, 144)
 
         self.log_table.itemClicked.connect(
             self.show_log_details
@@ -3358,8 +3427,8 @@ class SettingsWindow(QDialog):
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
         self.log_information.setText(
-            "Log Details:\n"
-            "Select a log entry to view its full details."
+            "Подробности записи журнала:\n"
+            "Выберите запись журнала, чтобы просмотреть подробности."
         )
         self.log_information.setMinimumHeight(48)
         self.log_information.setMaximumHeight(60)
@@ -3374,18 +3443,18 @@ class SettingsWindow(QDialog):
 
         buttons = QHBoxLayout()
 
-        delete_button = QPushButton("Delete Log")
+        delete_button = QPushButton("Удалить журнал")
         delete_button.clicked.connect(self.delete_log)
         buttons.addWidget(delete_button)
 
-        copy_button = QPushButton("Copy Log")
+        copy_button = QPushButton("Копировать журнал")
         copy_button.clicked.connect(self.copy_log)
         buttons.addWidget(copy_button)
 
         buttons.addStretch()
 
         self.log_information_close_button = QPushButton(
-            "Close"
+            "Закрыть"
         )
         self.log_information_close_button.clicked.connect(
             self.close_log_details
@@ -3398,12 +3467,12 @@ class SettingsWindow(QDialog):
         layout.addLayout(buttons)
         layout.addWidget(self.log_information)
 
-        tabs.addTab(tab, "Log")
+        tabs.addTab(tab, "Журнал")
 
     def close_log_details(self) -> None:
         self.log_information.setText(
-            "Log Details:\n"
-            "Select a log entry to view its full details."
+            "Подробности записи журнала:\n"
+            "Выберите запись журнала, чтобы просмотреть подробности."
         )
         self.log_information.setMinimumHeight(48)
         self.log_information.setMaximumHeight(60)
@@ -3436,13 +3505,13 @@ class SettingsWindow(QDialog):
         self.log_information.setMinimumHeight(100)
         self.log_information.setMaximumHeight(16777215)
         self.log_information.setText(
-            "Log Details:\n\n"
-            f"Timestamp: {timestamp}\n"
-            f"Event: {event}\n"
-            f"Type: {item_type}\n"
-            f"Status: {status}\n\n"
-            f"Key:\n{key}\n\n"
-            f"Detail:\n{detail}"
+            "Подробности записи журнала:\n\n"
+            f"Дата и время: {timestamp}\n"
+            f"Событие: {event}\n"
+            f"Тип: {item_type}\n"
+            f"Статус: {status}\n\n"
+            f"Ключ:\n{key}\n\n"
+            f"Подробности:\n{detail}"
         )
 
         self.log_information_close_button.setVisible(True)
@@ -3633,8 +3702,8 @@ class SettingsWindow(QDialog):
         except OSError as error:
             QMessageBox.critical(
                 self,
-                "Startup Monitor",
-                f"The log file could not be read.\n\n{error}",
+                "StartupGuard",
+                f"Не удалось прочитать журнал.\n\n{error}",
             )
             _restore_table_sort_state(
                 self.log_table,
@@ -3704,7 +3773,7 @@ class SettingsWindow(QDialog):
                 timestamp_item,
             )
 
-            event_item = QTableWidgetItem(event)
+            event_item = QTableWidgetItem(LOG_EVENT_LABELS.get(event, event))
             event_item.setForeground(
                 self._log_event_colour(event)
             )
@@ -3719,7 +3788,7 @@ class SettingsWindow(QDialog):
                 item_type
             )
 
-            type_item = QTableWidgetItem(item_type)
+            type_item = QTableWidgetItem(ITEM_TYPE_LABELS.get(item_type, item_type))
             type_item.setForeground(type_colour)
 
             self.log_table.setItem(
@@ -3738,7 +3807,7 @@ class SettingsWindow(QDialog):
                 QTableWidgetItem(detail),
             )
 
-            status_item = QTableWidgetItem(status)
+            status_item = QTableWidgetItem(LOG_STATUS_LABELS.get(status, status))
 
             if item_type in ("Gui", "Application"):
                 status_item.setForeground(type_colour)
@@ -3782,16 +3851,16 @@ class SettingsWindow(QDialog):
         if not self.paths.log.exists():
             QMessageBox.information(
                 self,
-                "Startup Monitor",
-                "The log file is already empty.",
+                "StartupGuard",
+                "Журнал уже пуст.",
             )
             self.refresh_log_table()
             return
 
         selected_button = QMessageBox.question(
             self,
-            "Delete Log",
-            "Delete the entire Startup Monitor log?",
+            "Удалить журнал",
+            "Удалить весь журнал StartupGuard?",
             QMessageBox.StandardButton.Yes
             | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
@@ -3805,8 +3874,8 @@ class SettingsWindow(QDialog):
         except OSError as error:
             QMessageBox.critical(
                 self,
-                "Startup Monitor",
-                f"The log file could not be deleted.\n\n{error}",
+                "StartupGuard",
+                f"Не удалось удалить журнал.\n\n{error}",
             )
             return
 
@@ -3816,8 +3885,8 @@ class SettingsWindow(QDialog):
         if not self.paths.log.exists():
             QMessageBox.information(
                 self,
-                "Startup Monitor",
-                "There is no log content to copy.",
+                "StartupGuard",
+                "Журнал пуст: нечего копировать.",
             )
             return
 
@@ -3829,16 +3898,16 @@ class SettingsWindow(QDialog):
         except OSError as error:
             QMessageBox.critical(
                 self,
-                "Startup Monitor",
-                f"The log file could not be read.\n\n{error}",
+                "StartupGuard",
+                f"Не удалось прочитать журнал.\n\n{error}",
             )
             return
 
         if not log_text:
             QMessageBox.information(
                 self,
-                "Startup Monitor",
-                "There is no log content to copy.",
+                "StartupGuard",
+                "Журнал пуст: нечего копировать.",
             )
             return
 
@@ -3846,8 +3915,8 @@ class SettingsWindow(QDialog):
 
         QMessageBox.information(
             self,
-            "Startup Monitor",
-            "The complete log has been copied to the clipboard.",
+            "StartupGuard",
+            "Весь журнал скопирован в буфер обмена.",
         )
 
     def _position_about_icon(self) -> None:
@@ -3917,35 +3986,29 @@ class SettingsWindow(QDialog):
         )
 
         information = QLabel(
-            f"Version: {APP_VERSION}<br>"
-            f"Build Date: {BUILD_DATE}<br>"
-            f"Today's Date: {date.today().isoformat()}"
+            f"Версия: {APP_VERSION}<br>"
+            f"Дата сборки: {BUILD_DATE}<br>"
+            f"Текущая дата: {date.today().isoformat()}"
         )
         information.setTextFormat(Qt.TextFormat.RichText)
         layout.addWidget(information)
 
         layout.addSpacing(16)
 
-        description_title = QLabel("Description:")
+        description_title = QLabel("Описание:")
         description_title.setStyleSheet(
             "font-weight: bold;"
             "font-size: 10pt;"
         )
         layout.addWidget(description_title)
 
-        description = QLabel(
-            "Monitors Windows startup locations for new or modified "
-            "entries. Provides real-time detection of startup "
-            "modifications including files, registry entries, and "
-            "scheduled tasks. Maintains a baseline of existing items "
-            "to reduce false alerts."
-        )
+        description = QLabel(APP_DESCRIPTION)
         description.setWordWrap(True)
         layout.addWidget(description)
 
         layout.addSpacing(14)
 
-        features_title = QLabel("Features:")
+        features_title = QLabel("Возможности:")
         features_title.setStyleSheet(
             "font-weight: bold;"
             "font-size: 10pt;"
@@ -3953,19 +4016,19 @@ class SettingsWindow(QDialog):
         layout.addWidget(features_title)
 
         features = QLabel(
-            "• Real-time monitoring of startup locations<br>"
-            "• File, registry, and scheduled task detection<br>"
-            "• Baseline management to reduce false alerts<br>"
-            "• Automatic removal of denied items<br>"
-            "• Configurable monitoring intervals<br>"
-            "• Comprehensive logging and reporting"
+            "• Контроль областей автозагрузки в реальном времени<br>"
+            "• Обнаружение файлов, записей реестра и заданий планировщика<br>"
+            "• Исходный список для уменьшения числа ложных уведомлений<br>"
+            "• Автоматическое удаление запрещённых записей<br>"
+            "• Настраиваемые интервалы проверки<br>"
+            "• Подробный журнал и отчёты"
         )
         features.setTextFormat(Qt.TextFormat.RichText)
         layout.addWidget(features)
 
         layout.addStretch()
 
-        author = QLabel(f"Author: {APP_AUTHOR}")
+        author = QLabel(f"Автор оригинала: {APP_AUTHOR} — {APP_COPYRIGHT}")
         layout.addWidget(author)
 
         github = QLabel(
@@ -3979,10 +4042,10 @@ class SettingsWindow(QDialog):
         )
         layout.addWidget(github)
 
-        license_label = QLabel(f"License: {APP_LICENSE}")
+        license_label = QLabel(f"Лицензия: {APP_LICENSE}")
         layout.addWidget(license_label)
 
-        tabs.addTab(tab, "About")
+        tabs.addTab(tab, "О программе")
 
     def _refresh_location_table(self) -> None:
         (
@@ -4035,7 +4098,8 @@ class SettingsWindow(QDialog):
         location_item = QTableWidgetItem(location)
         location_item.setData(Qt.ItemDataRole.UserRole, location)
 
-        type_item = QTableWidgetItem(location_type)
+        type_item = QTableWidgetItem(ITEM_TYPE_LABELS[location_type])
+        type_item.setData(Qt.ItemDataRole.UserRole, location_type)
         type_item.setForeground(
             item_type_colour(
                 location_type,
@@ -4058,7 +4122,8 @@ class SettingsWindow(QDialog):
     def add_folder(self) -> None:
         selected = QFileDialog.getExistingDirectory(
             self,
-            "Select folder",
+            "Выберите папку",
+            options=QFileDialog.Option.ShowDirsOnly | QFileDialog.Option.DontUseNativeDialog,
         )
 
         if not selected:
@@ -4069,8 +4134,8 @@ class SettingsWindow(QDialog):
         if selected in self.folders:
             QMessageBox.information(
                 self,
-                "Startup Monitor",
-                "That folder is already in the Locations list.",
+                "StartupGuard",
+                "Эта папка уже есть в списке областей контроля.",
             )
             return
 
@@ -4080,10 +4145,10 @@ class SettingsWindow(QDialog):
     def add_registry_path(self) -> None:
         value, accepted = QInputDialog.getText(
             self,
-            "Add Registry Path",
+            "Добавить раздел реестра",
             (
-                "Enter a Registry key path.\n\n"
-                "Examples:\n"
+                "Введите путь к разделу реестра.\n\n"
+                "Примеры:\n"
                 "HKCU\\Software\\Vendor\\Product\n"
                 "HKEY_LOCAL_MACHINE\\Software\\Vendor\\Product"
             ),
@@ -4103,8 +4168,8 @@ class SettingsWindow(QDialog):
         if value in self.registry_tokens:
             QMessageBox.information(
                 self,
-                "Startup Monitor",
-                "That Registry path is already in the Locations list.",
+                "StartupGuard",
+                "Этот раздел реестра уже есть в списке областей контроля.",
             )
             return
 
@@ -4120,9 +4185,9 @@ class SettingsWindow(QDialog):
         if not upper_value.startswith(valid_prefixes):
             QMessageBox.warning(
                 self,
-                "Invalid Registry Path",
+                "Неверный путь к разделу реестра",
                 (
-                    "The Registry path must begin with one of:\n\n"
+                    "Путь к разделу реестра должен начинаться с одного из вариантов:\n\n"
                     "HKCU\\\n"
                     "HKLM\\\n"
                     "HKEY_CURRENT_USER\\\n"
@@ -4140,8 +4205,8 @@ class SettingsWindow(QDialog):
         if len(rows) != 1:
             QMessageBox.information(
                 self,
-                "Startup Monitor",
-                "Select one location to edit.",
+                "StartupGuard",
+                "Выберите одну область для изменения.",
             )
             return
 
@@ -4153,12 +4218,12 @@ class SettingsWindow(QDialog):
             return
 
         old_location = location_item.text()
-        location_type = type_item.text()
+        location_type = type_item.data(Qt.ItemDataRole.UserRole)
 
         new_location, accepted = QInputDialog.getText(
             self,
-            f"Edit {location_type} Location",
-            "Location:",
+            f"Изменить область контроля: {ITEM_TYPE_LABELS[location_type]}",
+            "Расположение:",
             text=old_location,
         )
 
@@ -4174,7 +4239,7 @@ class SettingsWindow(QDialog):
             if new_location in self.folders:
                 QMessageBox.information(
                     self,
-                    "Startup Monitor",
+                    "StartupGuard",
                     "That folder is already in the Locations list.",
                 )
                 return
@@ -4185,7 +4250,7 @@ class SettingsWindow(QDialog):
             if new_location in self.registry_tokens:
                 QMessageBox.information(
                     self,
-                    "Startup Monitor",
+                    "StartupGuard",
                     "That Registry path is already in the Locations list.",
                 )
                 return
@@ -4201,8 +4266,8 @@ class SettingsWindow(QDialog):
         if not rows:
             QMessageBox.information(
                 self,
-                "Startup Monitor",
-                "Select one or more locations first.",
+                "StartupGuard",
+                "Сначала выберите одну или несколько областей контроля.",
             )
             return
 
@@ -4233,8 +4298,8 @@ class SettingsWindow(QDialog):
         if not rows:
             QMessageBox.information(
                 self,
-                "Startup Monitor",
-                "Select one or more locations to remove.",
+                "StartupGuard",
+                "Выберите одну или несколько областей для удаления.",
             )
             return
 
@@ -4250,7 +4315,7 @@ class SettingsWindow(QDialog):
             pending.append(
                 (
                     location_item.text(),
-                    type_item.text(),
+                    type_item.data(Qt.ItemDataRole.UserRole),
                 )
             )
 
@@ -4262,13 +4327,13 @@ class SettingsWindow(QDialog):
         if len(pending) == 1:
             location, location_type = pending[0]
             self.location_confirmation_label.setText(
-                f"Are you sure you want to remove this "
-                f"{location_type.lower()} location?\n{location}"
+                f"Удалить эту область контроля?\n"
+                f"{ITEM_TYPE_LABELS[location_type]}: {location}"
             )
         else:
             self.location_confirmation_label.setText(
-                f"Are you sure you want to remove these "
-                f"{len(pending)} locations?"
+                f"Удалить выбранные области контроля "
+                f"({len(pending)})?"
             )
 
         self.location_confirmation.setVisible(True)
@@ -4310,18 +4375,18 @@ class SettingsWindow(QDialog):
 
         menu = QMenu(self)
 
-        edit_action = menu.addAction("Edit")
-        remove_action = menu.addAction("Remove")
+        edit_action = menu.addAction("Изменить")
+        remove_action = menu.addAction("Удалить")
         menu.addSeparator()
 
-        refresh_action = menu.addAction("Refresh")
+        refresh_action = menu.addAction("Обновить")
         menu.addSeparator()
 
-        add_folder_action = menu.addAction("Add Folder")
-        add_registry_action = menu.addAction("Add Registry Path")
+        add_folder_action = menu.addAction("Добавить папку")
+        add_registry_action = menu.addAction("Добавить раздел реестра")
         menu.addSeparator()
 
-        go_to_action = menu.addAction("Go to...")
+        go_to_action = menu.addAction("Перейти…")
 
         edit_action.setEnabled(clicked_index.isValid())
         remove_action.setEnabled(clicked_index.isValid())
@@ -4369,12 +4434,12 @@ class SettingsWindow(QDialog):
             if location_item is None or type_item is None:
                 return
 
-            if type_item.text() == "Folder":
+            if type_item.data(Qt.ItemDataRole.UserRole) == "Folder":
                 self._open_file_location(
                     location_item.text(),
                     folder_only=True,
                 )
-            elif type_item.text() == "Registry":
+            elif type_item.data(Qt.ItemDataRole.UserRole) == "Registry":
                 self._open_registry_location(
                     location_item.text()
                 )
@@ -4402,7 +4467,7 @@ class SettingsWindow(QDialog):
             )
 
             location = location_item.text()
-            location_type = type_item.text()
+            location_type = type_item.data(Qt.ItemDataRole.UserRole)
 
             if location_type == "Folder":
                 folders[location] = enabled
@@ -4423,9 +4488,9 @@ class SettingsWindow(QDialog):
         paused: bool,
     ) -> None:
         self.monitoring_button.setText(
-            "Resume Monitoring"
+            "Возобновить контроль"
             if paused
-            else "Pause Monitoring"
+            else "Приостановить контроль"
         )
         self.monitoring_status_label.setVisible(
             paused
@@ -4469,7 +4534,7 @@ class SettingsWindow(QDialog):
             )
 
         information.setText(
-            "Location/Path:"
+            "Расположение / путь:"
         )
 
         return information
@@ -4527,11 +4592,11 @@ class SettingsWindow(QDialog):
         label.setWordWrap(True)
         confirmation_layout.addWidget(label, 1)
 
-        confirm_button = QPushButton("OK")
+        confirm_button = QPushButton("ОК")
         confirm_button.clicked.connect(confirm_callback)
         confirmation_layout.addWidget(confirm_button)
 
-        cancel_button = QPushButton("Cancel")
+        cancel_button = QPushButton("Отмена")
         cancel_button.clicked.connect(cancel_callback)
         confirmation_layout.addWidget(cancel_button)
 
@@ -4560,10 +4625,10 @@ class SettingsWindow(QDialog):
             ):
                 QMessageBox.warning(
                     self,
-                    "Invalid Setting",
+                    "Недопустимая настройка",
                     (
-                        f"{label} must be a whole number "
-                        f"from {minimum} to {maximum}."
+                        f"«{label}»: введите целое число "
+                        f"от {minimum} до {maximum}."
                     ),
                 )
                 edit.setFocus()
@@ -4575,10 +4640,10 @@ class SettingsWindow(QDialog):
             except ValueError:
                 QMessageBox.warning(
                     self,
-                    "Invalid Setting",
+                    "Недопустимая настройка",
                     (
-                        f"{label} must be a whole number "
-                        f"from {minimum} to {maximum}."
+                        f"«{label}»: введите целое число "
+                        f"от {minimum} до {maximum}."
                     ),
                 )
                 edit.setFocus()
@@ -4588,10 +4653,10 @@ class SettingsWindow(QDialog):
             if not minimum <= value <= maximum:
                 QMessageBox.warning(
                     self,
-                    "Invalid Setting",
+                    "Недопустимая настройка",
                     (
-                        f"{label} must be a whole number "
-                        f"from {minimum} to {maximum}."
+                        f"«{label}»: введите целое число "
+                        f"от {minimum} до {maximum}."
                     ),
                 )
                 edit.setFocus()

@@ -72,7 +72,8 @@ def read_receipt() -> tuple[str, str] | None:
         return None
     if kind == winreg.REG_SZ:
         path, _, fingerprint = value.partition("|")
-        if is_logon_task_path(path) and re.fullmatch(r"[a-f0-9]{64}", fingerprint):
+        # Read both existing encodings; ownership still requires an exact match to the task.
+        if is_logon_task_path(path) and re.fullmatch(r"(?:[A-F0-9]{16}|[a-f0-9]{64})", fingerprint):
             return path, fingerprint
     return None
 

@@ -7,7 +7,8 @@ from unittest.mock import Mock, patch
 
 from config_store import ConfigStore, Paths
 from engine import MonitorEngine
-from logon_task import LOGON_ARGUMENT, LogonState, _logon_task, launched_at_logon
+from logon_task import LOGON_ARGUMENT, LogonState, _logon_task, _save_receipt, launched_at_logon, read_receipt
+from scanners import stable_hash
 from service_scanner import ServiceSnapshot
 from task_scanner import TASK_NS, TaskSnapshot, _entry
 
@@ -33,6 +34,33 @@ def registered(executable=EXE, *, enabled=True, description="StartupGuard", argu
 class SchedulerError(Exception):
     def __init__(self, hresult):
         self.hresult = hresult
+
+
+class ReceiptTests(TestCase):
+    def test_write_read_and_clear_both_existing_encodings(self):
+        from unittest.mock import MagicMock
+
+        registry = MagicMock(REG_SZ=1, KEY_SET_VALUE=2)
+        values = {}
+
+        def read(_key, name):
+            if name not in values:
+                raise FileNotFoundError(name)
+            return values[name]
+
+        registry.QueryValueEx.side_effect = read
+        registry.SetValueEx.side_effect = lambda _key, name, _reserved, kind, value: values.update({name: (value, kind)})
+        registry.DeleteValue.side_effect = lambda _key, name: values.pop(name)
+        with patch.dict("sys.modules", winreg=registry):
+            self.assertIsNone(read_receipt())
+            for fingerprint in (stable_hash("legacy"), _entry(registered(), TASK).fingerprint):
+                with self.subTest(fingerprint=fingerprint):
+                    _save_receipt(TASK, fingerprint)
+                    self.assertEqual(read_receipt(), (TASK, fingerprint))
+                    _save_receipt(TASK, None)
+                    self.assertIsNone(read_receipt())
+            _save_receipt(TASK, "invalid")
+            self.assertIsNone(read_receipt())
 
 
 class SchedulerTests(TestCase):

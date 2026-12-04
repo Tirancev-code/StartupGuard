@@ -1,7 +1,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QApplication, QLabel, QStyle, QStyleOptionButton, 
 from config_store import ConfigStore, Paths
 from engine import MonitorEngine, ReviewItem
 from gui import ApplicationUI, QCheckBox, ReviewDialog, SettingsWindow, _checkbox_rect, apply_theme
+from scanners import stable_hash
 from service_scanner import ServiceEntry, ServiceSnapshot
 
 
@@ -145,7 +146,9 @@ class Task006Tests(TestCase):
             dialog.assert_called_once()
 
     def test_deferred_monitor_tick_does_not_remove_denied_entry(self):
-        key = r"C:\Tools\Denied.exe"
+        path = self.paths.app / "Denied.exe"
+        path.write_bytes(b"entry")
+        key = str(path)
         self.store.save_allowed_denied({}, {key: "OLDHASH"})
         self.store.save_settings({"MonitorTasks": "0", "Registry": "0", "NotifyDeniedAgain": "0", "ShowReview": "0"})
         self.engine.reload_all()
@@ -156,3 +159,71 @@ class Task006Tests(TestCase):
             self.assertEqual((item.key, item.status), (key, "Denied item recreated"))
             remove.assert_not_called()
         self.assertEqual(self.store.load_allowed_denied(), ({}, {key: "OLDHASH"}))
+
+    def test_deferred_file_edit_requeues_and_missing_file_drops(self):
+        path = self.paths.app / "Startup.lnk"
+        path.write_bytes(b"old")
+        key = str(path)
+        with (patch("engine.scan_folders", return_value={key: stable_hash(key)}),
+              patch("engine.scan_services", return_value=ServiceSnapshot({}))):
+            old, = self.engine.monitor_tick(defer_review=True)
+        ui = ApplicationUI(self.engine, self.store, self.paths, Mock(), lambda: False, defer_reviews=True)
+        ui.enqueue_review([old])
+        with patch("gui.ReviewDialog"):
+            ui.open_pending_reviews()
+            path.write_bytes(b"new")  # A same-size edit at the same path also invalidates the decision.
+            old.allowed = False
+            ui._apply_review([old])
+            recheck, = ui.pending_reviews[0]
+            self.assertEqual(recheck.status, "Changed")
+            self.assertEqual(path.read_bytes(), b"new")
+            self.assertEqual(self.store.load_allowed_denied(), ({}, {}))
+            ui.open_pending_reviews()
+            path.unlink()
+            ui._apply_review([recheck])
+            self.assertEqual(ui.pending_reviews, [])
+            self.assertEqual(self.store.load_allowed_denied(), ({}, {}))
+
+    def test_deferred_unchanged_file_can_be_deleted(self):
+        path = self.paths.app / "Startup.lnk"
+        path.write_bytes(b"file")
+        key = str(path)
+        fingerprint = stable_hash(key)
+        with (patch("engine.scan_folders", return_value={key: fingerprint}),
+              patch("engine.scan_services", return_value=ServiceSnapshot({}))):
+            item, = self.engine.monitor_tick(defer_review=True)
+        item.allowed = False
+        self.assertEqual(self.engine.commit_review([item], defer_review=True), [])
+        self.assertFalse(path.exists())
+        self.assertEqual(self.store.load_allowed_denied(), ({}, {key: fingerprint}))
+
+    def test_deferred_registry_changed_missing_and_verified_decisions(self):
+        key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run|Example"
+        old = stable_hash(f"{key}|old")
+        item = ReviewItem(key, "Example", "reg", key, "New", old, False)
+        registry = MagicMock(KEY_WOW64_64KEY=256, KEY_WOW64_32KEY=512, KEY_QUERY_VALUE=1, KEY_SET_VALUE=2)
+        with patch("scanners.winreg", registry):
+            registry.QueryValueEx.return_value = ("new", 1)
+            changed, = self.engine.commit_review([item], defer_review=True)
+            self.assertEqual(changed.item_hash, stable_hash(f"{key}|new"))
+            registry.DeleteValue.assert_not_called()
+            self.assertEqual(self.store.load_allowed_denied(), ({}, {}))
+
+            item.allowed = True  # A stale allow also needs a fresh review.
+            self.assertEqual(len(self.engine.commit_review([item], defer_review=True)), 1)
+            self.assertEqual(self.store.load_allowed_denied(), ({}, {}))
+
+            registry.QueryValueEx.side_effect = FileNotFoundError
+            self.assertEqual(self.engine.commit_review([changed], defer_review=True), [])
+            registry.DeleteValue.assert_not_called()
+            self.assertEqual(self.store.load_allowed_denied(), ({}, {}))
+
+            registry.QueryValueEx.side_effect = PermissionError
+            unverified, = self.engine.commit_review([changed], defer_review=True)
+            self.assertEqual(unverified.status, "Unverified")
+            registry.DeleteValue.assert_not_called()
+
+            registry.QueryValueEx.side_effect = None
+            self.assertEqual(self.engine.commit_review([changed], defer_review=True), [])
+            registry.DeleteValue.assert_called_once_with(registry.OpenKey.return_value, "Example")
+            self.assertEqual(self.store.load_allowed_denied(), ({}, {key: changed.item_hash}))

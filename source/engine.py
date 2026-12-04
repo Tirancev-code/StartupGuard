@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import Dict, Iterable, List
 
 from config_store import ConfigStore, Paths
-from scanners import delete_registry_value, delete_task, scan_folders, scan_registry, scan_tasks
+from scanners import (delete_registry_value, delete_task, file_content_fingerprint, scan_folders, scan_registry,
+                      scan_tasks, verify_deferred_registry_value)
 from task_scanner import (START_BOUNDARY_TASKS, TASK_CATEGORIES, TASK_FIELDS, TRIGGER_LABELS,
                           TaskDeletion, TaskEntry, TaskSnapshot, is_logon_task_path, is_system_task, only_start_boundary_changed)
 from logon_task import LogonState, logon_task, read_receipt
@@ -40,6 +41,7 @@ class ReviewItem:
     allowed: bool
     task_changes: str = ""
     informational: bool = False
+    file_content_hash: str | None = None
 
 
 class MonitorEngine:
@@ -283,8 +285,19 @@ class MonitorEngine:
 
             items: List[ReviewItem] = []
             for key, item_hash in current_files.items():
+                previous_count = len(items)
                 self._process_item(items, key, Path(key).name, "file", key, item_hash, self.base_folders,
                                    defer_review=defer_review)
+                if defer_review and len(items) > previous_count:
+                    try:
+                        current = file_content_fingerprint(key)
+                    except OSError:
+                        items[-1].task_changes = "Не удалось прочитать файл для проверки содержимого."
+                    else:
+                        if current is None:
+                            items.pop()
+                        else:
+                            items[-1].file_content_hash = current
             for key, item_hash in current_registry.items():
                 display = key.rsplit("|", 1)[-1] or "(Default)"
                 self._process_item(items, key, display, "reg", key, item_hash, self.base_registry,
@@ -993,6 +1006,7 @@ class MonitorEngine:
         from_task_baseline: bool = False,
         confirmed_services: dict[tuple[str, str], bool] | None = None,
         service_errors: list[str] | None = None,
+        defer_review: bool = False,
     ) -> list[ReviewItem]:
         changed = []
         other_items = []
@@ -1009,6 +1023,9 @@ class MonitorEngine:
         with self.lock:
             baseline_changed = False
             for item in other_items:
+                deferred_startup = defer_review and item.item_type in ("file", "reg")
+                if deferred_startup and not self._verify_deferred_startup(item, changed):
+                    continue
                 if item.allowed:
                     self.allowed[item.key] = item.item_hash
                     self.denied.pop(item.key, None)
@@ -1034,12 +1051,45 @@ class MonitorEngine:
                             baseline_changed = True
                     self.denied[item.key] = item.item_hash
                     self.allowed.pop(item.key, None)
-                    if item.item_type != "task":
+                    if item.item_type != "task" and not deferred_startup:
                         self.remove_item(item)
             self.store.save_allowed_denied(self.allowed, self.denied)
             if baseline_changed:
                 self.store.save_task_baseline(self.base_tasks)
         return changed
+
+    def _verify_deferred_startup(self, item: ReviewItem, rechecks: list[ReviewItem]) -> bool:
+        """Re-read immediately before applying a decision; a deny deletes only if it still matches."""
+        file_item = item.item_type == "file"
+        expected = item.file_content_hash if file_item else item.item_hash
+        try:
+            if file_item:
+                current = file_content_fingerprint(item.key)
+                if current is not None and current == expected and not item.allowed:
+                    try:
+                        Path(item.key).unlink()
+                    except FileNotFoundError:
+                        return False
+            else:
+                current = verify_deferred_registry_value(item.key, item.item_hash, delete=not item.allowed)
+        except OSError as error:
+            detail = "Не удалось сверить запись или выполнить удаление; решение не применено."
+            self.log("DETECT_MODIFIED", item.item_type, item.key, f"{detail} {type(error).__name__}", "WARNING")
+            rechecks.append(replace(item, status="Unverified", task_changes=detail))
+            return False
+
+        if current is None:
+            return False
+        if current != expected:
+            detail = "Запись изменилась или ранее не читалась; требуется повторная проверка."
+            self.log("DETECT_MODIFIED", item.item_type, item.key, detail, "WARNING")
+            rechecks.append(replace(item, status="Changed", task_changes=detail,
+                                    item_hash=item.item_hash if file_item else current,
+                                    file_content_hash=current if file_item else None))
+            return False
+        if not item.allowed:
+            self.log(f"REMOVE_{item.item_type.upper()}", item.item_type, item.key, item.detail, "SUCCESS")
+        return True
 
     def _commit_service(self, item: ReviewItem, confirmed: dict[tuple[str, str], bool], errors: list[str] | None) -> None:
         token = (item.key, item.item_hash)

@@ -5321,7 +5321,9 @@ class ApplicationUI:
             for group in self.pending_reviews:
                 for index, item in enumerate(group):
                     replacement = incoming.get(item.key)
-                    if replacement is not None and replacement.item_hash != item.item_hash:
+                    if replacement is not None and (replacement.item_hash, replacement.file_content_hash) != (
+                        item.item_hash, item.file_content_hash
+                    ):
                         group[index] = replacement
 
         existing_keys = set(self.recently_handled_keys)
@@ -5445,7 +5447,8 @@ class ApplicationUI:
 
             self.submit_service_work(work, completed)
         other_items = [item for item in items if item.item_type != "service"]
-        changed = self.engine.commit_review(other_items, confirmed_system_tasks=confirmed) if other_items else []
+        changed = self.engine.commit_review(other_items, confirmed_system_tasks=confirmed,
+                                            defer_review=self.defer_reviews) if other_items else []
         if self.settings_window is not None and self.settings_window.isVisible():
             self.settings_window.refresh_decision_lists()
 

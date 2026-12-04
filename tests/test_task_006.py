@@ -90,8 +90,14 @@ class Task006Tests(TestCase):
         QTest.qWait(180)
         window.service_filter.setCurrentIndex(window.service_filter.findData(a.category))
         self.assertEqual(field.text(), "exe")
-        self.assertTrue(any(label.text() == "Показано: 1 из 2" for label in tab.findChildren(QLabel)))
+        self.assertEqual([label.text() for label in tab.findChildren(QLabel) if "Показано:" in label.text()],
+                         ["Показано: 1 из 2"])
         self.assertEqual(window.services_table.item(0, 0).text(), a.name)
+        self.engine.service_snapshot = ServiceSnapshot({e.key: e for e in (a, b)}, ("Access denied",))
+        window._refresh_services()
+        self.assertIn("Неполный снимок. Ошибка: Access denied", window.service_status.text())
+        self.assertEqual([label.text() for label in tab.findChildren(QLabel) if "Показано:" in label.text()],
+                         ["Показано: 1 из 2"])
 
     def test_checkbox_paint_and_center_hit_in_all_three_themes(self):
         if not hasattr(self.app, "_startup_monitor_system_style"):

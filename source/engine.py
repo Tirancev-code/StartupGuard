@@ -380,12 +380,14 @@ class MonitorEngine:
             key = service_key(name)
             if key not in self.cancelled and key not in snapshot.entries:
                 items.append(ReviewItem(key, name, "service", detail, "Unverified", "", False, informational=True))
-        if not self.service_baseline_ready and not snapshot.errors:
-            baseline = {key: entry.fingerprint for key, entry in snapshot.entries.items()
-                        if not entry.service_type & USER_SERVICE_BITS}
+        persist_baseline = self.settings.get("PersistentBaseline", "1") == "1"
+        if persist_baseline and not self.service_baseline_ready and not snapshot.errors:
+            baseline = self.base_services.copy()
             details = self.service_details.copy()
-            for key in baseline:
-                entry = snapshot.entries[key]
+            for key, entry in snapshot.entries.items():
+                if key in baseline:
+                    continue
+                baseline[key] = entry.fingerprint
                 previous = self.denied.get(key) or self.allowed.get(key)
                 fields = self._service_fields(key, previous)
                 known = {previous: fields} if previous and fields else {}
@@ -403,8 +405,8 @@ class MonitorEngine:
         for key, entry in snapshot.entries.items():
             if not self._service_enabled(entry.category):
                 continue
-            if not self.service_baseline_ready and not entry.service_type & USER_SERVICE_BITS:
-                continue  # As before, don't initialize the ordinary-service baseline from partial data.
+            if not self.service_baseline_ready and snapshot.errors and not entry.service_type & USER_SERVICE_BITS:
+                continue  # Wait for a complete scan before reviewing ordinary services without a ready baseline.
             fingerprint = entry.fingerprint
             if self.denied.get(key) == fingerprint and entry.start_type == 4:
                 continue  # The requested restriction is already in place.

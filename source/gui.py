@@ -3455,7 +3455,7 @@ class SettingsWindow(QDialog):
             sort_column,
             sort_order,
         )
-        self._show_task_count(snapshot)
+        self._show_task_diagnostics(snapshot)
 
     def _filter_base_tasks(self) -> None:
         self._cancel_filtered_task_removals()
@@ -4015,19 +4015,19 @@ class SettingsWindow(QDialog):
                 self.cancel_remove_base_tasks()
             self._populate_base_tasks_table()
         else:
-            self._show_task_count(snapshot)
+            self._show_task_diagnostics(snapshot)
 
-    def _show_task_count(self, snapshot) -> None:
-        count = f"Показано: {self.base_tasks_table.rowCount()} из {len(self.displayed_tasks)}"
+    def _show_task_diagnostics(self, snapshot) -> None:
         if self.engine.settings.get("MonitorTasks", "1") != "1":
             text = "Контроль заданий выключен"
         elif snapshot is None:
             text = "Ожидание проверки задач"
         elif snapshot.errors:
-            text = f"Ошибка проверки задач: {snapshot.errors[0]}. Неполный снимок. {count} полученных"
+            text = f"Ошибка проверки задач: {snapshot.errors[0]}. Неполный снимок."
         else:
-            text = count
+            text = ""
         self.task_status_label.setText(text)
+        self.task_status_label.setVisible(bool(text))
 
     def _build_services_tab(self, tabs: QTabWidget) -> None:
         tab = QWidget()
@@ -4102,20 +4102,19 @@ class SettingsWindow(QDialog):
             return
         if not any(self.engine.settings.get(key, "1") == "1" for key in SERVICE_CATEGORIES):
             text = "Контроль служб выключен"
-            if snapshot is not None:
-                text += f". Показано: {self.services_table.rowCount()} из {len(snapshot.entries)}"
-                if snapshot.errors:
-                    text += f". Неполный снимок: {snapshot.errors[0]}"
+            if snapshot is not None and snapshot.errors:
+                text += f". Неполный снимок: {snapshot.errors[0]}"
         elif snapshot is None:
             text = "Ожидание проверки служб"
+        elif snapshot.errors:
+            text = f"Неполный снимок. Ошибка: {snapshot.errors[0]}"
+            if not self.engine.service_baseline_ready:
+                text += " Исходный список ещё не создан."
         else:
-            text = f"Показано: {self.services_table.rowCount()} из {len(snapshot.entries)}"
-            if snapshot.errors:
-                text = f"Неполный снимок. {text} полученных. Ошибка: {snapshot.errors[0]}"
-                if not self.engine.service_baseline_ready:
-                    text += " Исходный список ещё не создан."
+            text = ""
         if self.service_status.text() != text:
             self.service_status.setText(text)
+        self.service_status.setVisible(bool(text))
 
     def _service_menu_requested(self, point) -> None:
         cell = self.services_table.itemAt(point)

@@ -1,3 +1,17 @@
+# StartupGuard
+
+Русскоязычная портативная утилита Windows x64 на основе [Startup Monitor 64](https://github.com/sl2365/Startup-Monitor-64).
+
+**Состояние на 04.12.2026:** мониторинг автозагрузки, реестра и планировщика через Windows COM; актуальный список заданий, категории, фильтры, разрешения и запреты, журнал изменений и подтверждаемое удаление. TASK-002 и TASK-003 объединены в main. Контроль служб Windows (TASK-004) — следующая задача, не готовая функция.
+
+- [Текущее состояние, результаты приёмки и TASK-004](docs/STATUS.md)
+- [Порядок совместной разработки](DEVELOPMENT-WORKFLOW.md)
+- [Технические заметки о планировщике](docs/TASK-003-NOTES.md)
+
+Сборки StartupGuard предназначены для внутренней приёмки; собственный релиз не опубликован. Ниже сохранена документация исходного проекта; её ссылки на релизы и инструкции относятся к upstream и могут не отражать изменения StartupGuard.
+
+---
+
 # Startup Monitor 64
 
 [![Release](https://img.shields.io/github/v/release/sl2365/Startup-Monitor-64?style=for-the-badge-square&logo=github&logoColor=white&color=orange)](https://github.com/sl2365/Startup-Monitor-64/releases/latest/download/Startup-Monitor-64.rar)

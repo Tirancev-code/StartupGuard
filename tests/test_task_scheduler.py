@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 from config_store import ConfigStore, Paths
 from engine import MonitorEngine, ReviewItem, RULE_TASK_PREFIX
+from service_scanner import ServiceSnapshot
 from task_scanner import TASK_NS, TaskDeletion, TaskEntry, TaskSnapshot, delete_task, scan_tasks
 
 
@@ -124,6 +125,9 @@ class ScannerTests(unittest.TestCase):
 class EngineTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
+        services = patch("engine.scan_services", return_value=ServiceSnapshot({}))
+        services.start()
+        self.addCleanup(services.stop)
         self.addCleanup(temp.cleanup)
         with patch("config_store.application_directory", return_value=Path(temp.name)):
             self.paths = Paths.create()

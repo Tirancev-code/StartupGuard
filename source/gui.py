@@ -56,6 +56,7 @@ ITEM_TYPE_LABELS = {
     "File": "Файл",
     "Folder": "Папка",
     "Task": "Задание",
+    "Service": "Служба",
     "Gui": "Интерфейс",
     "Application": "Приложение",
     "Engine": "Модуль контроля",
@@ -85,6 +86,9 @@ LOG_EVENT_LABELS = {
     "MONITOR_ERROR": "Ошибка контроля",
     "TASK_SCAN_ERROR": "Ошибка проверки задач",
     "TASK_BASELINE_MIGRATED": "Обновление базы задач",
+    "SERVICE_SCAN_ERROR": "Ошибка проверки служб",
+    "SERVICE_BASELINE": "Исходный список служб",
+    "SERVICE_DISABLE": "Отключение запуска службы",
 }
 LOG_STATUS_LABELS = {
     "NEW_ITEM": "Новая запись",
@@ -121,6 +125,18 @@ from engine import (
 )
 from scanners import REGISTRY_TARGETS
 from task_scanner import TASK_CATEGORIES, is_system_task
+from service_scanner import SERVICE_CATEGORIES, SERVICE_PREFIX, STATES
+
+
+def _confirm_service(parent: QWidget | None, title: str, message: str, name: str) -> bool:
+    dialog = QMessageBox(parent)
+    dialog.setIcon(QMessageBox.Icon.Warning)
+    dialog.setWindowTitle(title)
+    dialog.setTextFormat(Qt.TextFormat.PlainText)
+    dialog.setText(f"{message}\n\n{name}")
+    dialog.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+    dialog.setDefaultButton(QMessageBox.StandardButton.No)
+    return dialog.exec() == QMessageBox.StandardButton.Yes
 
 
 def _confirm_system_task(parent: QWidget | None, item: ReviewItem) -> bool:
@@ -462,6 +478,16 @@ class ReviewDialog(QDialog):
         )
         if any(is_system_task(item.key) for item in items if item.item_type == "task"):
             instructions.setText(instructions.text() + " Для системных заданий Windows нужно отдельное подтверждение.")
+        if any(item.item_type == "service" for item in items):
+            if all(item.item_type == "service" for item in items):
+                title.setText("Обнаружены новые или изменённые службы Windows.")
+                instructions.setText("Отметьте службы, которые нужно разрешить.")
+            else:
+                instructions.setText(instructions.text().replace(
+                    "Неотмеченные записи будут запрещены и удалены.",
+                    "Неотмеченные записи, кроме служб, будут запрещены и удалены.",
+                ))
+            instructions.setText(instructions.text() + " Службы не удаляются: отключение запуска требует подтверждения.")
         instructions.setWordWrap(True)
         layout.addWidget(instructions)
 
@@ -493,6 +519,8 @@ class ReviewDialog(QDialog):
                 display_type = "Folder"
             elif normalised_type == "task":
                 display_type = "Task"
+            elif normalised_type == "service":
+                display_type = "Service"
             else:
                 display_type = item.item_type.strip().title()
 
@@ -722,6 +750,7 @@ class SettingsWindow(QDialog):
         self._build_denied_tab(tabs)
         self._build_base_startup_tab(tabs)
         self._build_base_tasks_tab(tabs)
+        self._build_services_tab(tabs)
         self._build_log_tab(tabs)
         self._build_about_tab(tabs)
 
@@ -977,7 +1006,7 @@ class SettingsWindow(QDialog):
             if check is not None:
                 check.setChecked(default_checked)
 
-        for key in TASK_CATEGORIES:
+        for key in (*TASK_CATEGORIES, *SERVICE_CATEGORIES):
             self.option_checks[key].setChecked(True)
 
         system_button = self.theme_buttons.get("System")
@@ -1925,6 +1954,8 @@ class SettingsWindow(QDialog):
                 or key.startswith(RULE_TASK_PREFIX)
             ):
                 item_type = "Task"
+            elif key.startswith(SERVICE_PREFIX):
+                item_type = "Service"
             elif "|" in key:
                 item_type = "Registry"
             elif key.startswith("\\") and not key.startswith("\\\\"):
@@ -3719,6 +3750,7 @@ class SettingsWindow(QDialog):
 
     def _refresh_log_if_changed(self) -> None:
         self._refresh_task_status()
+        self._refresh_services()
         current_signature = self._log_file_signature()
 
         if current_signature == self.log_file_signature:
@@ -3752,6 +3784,84 @@ class SettingsWindow(QDialog):
         else:
             text = count
         self.task_status_label.setText(text)
+
+    def _build_services_tab(self, tabs: QTabWidget) -> None:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        self.service_status = QLabel()
+        self.service_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.service_status.setWordWrap(True)
+        layout.addWidget(self.service_status)
+
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("Категория:"))
+        self.service_filter = QComboBox()
+        self.service_filter.addItem("Все", "")
+        for key, label in SERVICE_CATEGORIES.items():
+            self.service_filter.addItem(label, key)
+        controls.addWidget(self.service_filter)
+        controls.addSpacing(12)
+        controls.addWidget(QLabel("Контролировать:"))
+        for key, label in SERVICE_CATEGORIES.items():
+            check = QCheckBox(label)
+            check.setChecked(self.settings.get(key, "1") == "1")
+            self.option_checks[key] = check
+            controls.addWidget(check)
+        controls.addStretch()
+        layout.addLayout(controls)
+        layout.addWidget(QLabel("Категория предварительная и не подтверждает безопасность службы."))
+
+        self.services_table = QTableWidget(0, 6)
+        self._configure_action_table(self.services_table)
+        self.services_table.setHorizontalHeaderLabels(
+            ["Имя службы", "Отображаемое название", "Категория", "Тип запуска", "Состояние", "Путь запуска"]
+        )
+        for column, width in enumerate((140, 180, 95, 155, 110)):
+            self.services_table.setColumnWidth(column, width)
+        self.services_table.horizontalHeader().setStretchLastSection(True)
+        self.services_table.setSortingEnabled(True)
+        self.displayed_service_snapshot = None
+        self.service_filter.currentIndexChanged.connect(self._populate_services_table)
+        layout.addWidget(self.services_table)
+        tabs.addTab(tab, "Службы")
+        self._populate_services_table()
+
+    def _populate_services_table(self) -> None:
+        snapshot = self.displayed_service_snapshot = self.engine.service_snapshot
+        entries = snapshot.entries.values() if snapshot is not None else ()
+        selected = self.service_filter.currentData()
+        visible = [entry for entry in entries if not selected or selected == entry.category]
+        table = self.services_table
+        sort = _capture_table_sort_state(table)
+        table.setSortingEnabled(False)
+        table.setRowCount(0)
+        table.setRowCount(len(visible))
+        for row, entry in enumerate(visible):
+            values = (entry.name, entry.title, SERVICE_CATEGORIES[entry.category], entry.start_label,
+                      STATES.get(entry.state, str(entry.state)), entry.command)
+            for column, value in enumerate(values):
+                cell = QTableWidgetItem(value)
+                cell.setToolTip(value)
+                table.setItem(row, column, cell)
+        _restore_table_sort_state(table, *sort)
+        self._refresh_services()
+
+    def _refresh_services(self) -> None:
+        snapshot = self.engine.service_snapshot
+        if self.displayed_service_snapshot is not snapshot:
+            self._populate_services_table()
+            return
+        if not any(self.engine.settings.get(key, "1") == "1" for key in SERVICE_CATEGORIES):
+            text = "Контроль служб выключен"
+        elif snapshot is None:
+            text = "Ожидание проверки служб"
+        else:
+            text = f"Показано: {self.services_table.rowCount()} из {len(snapshot.entries)}"
+            if snapshot.errors:
+                text = f"Неполный снимок. {text} полученных. Ошибка: {snapshot.errors[0]}"
+                if not self.engine.service_baseline_ready:
+                    text += " Исходный список ещё не создан."
+        self.service_status.setText(text)
 
     def refresh_log_table(
         self,
@@ -4921,7 +5031,32 @@ class ApplicationUI:
             if not item.allowed and item.item_type == "task" and is_system_task(item.key)
             and _confirm_system_task(self.current_review, item)
         )
-        changed = self.engine.commit_review(items, confirmed_system_tasks=confirmed)
+        service_confirmations = {}
+        snapshot = self.engine.service_snapshot
+        for item in items:
+            if item.allowed or item.item_type != "service":
+                continue
+            entry = snapshot.entries.get(item.key) if snapshot is not None else None
+            if not _confirm_service(self.current_review, "Отключение запуска службы",
+                                    "Запретить службу и отключить её запуск? Работающий процесс не будет остановлен.",
+                                    item.display_name):
+                continue
+            system = entry is not None and entry.category == "MonitorServicesWindows"
+            if system and not _confirm_service(self.current_review, "Системная служба Windows",
+                                               "Отключение запуска системной службы может нарушить работу Windows. Подтвердить?",
+                                               item.display_name):
+                continue
+            service_confirmations[item.key, item.item_hash] = system
+        service_errors = []
+        changed = self.engine.commit_review(items, confirmed_system_tasks=confirmed,
+                                            confirmed_services=service_confirmations, service_errors=service_errors)
+        if service_errors:
+            dialog = QMessageBox(self.current_review)
+            dialog.setIcon(QMessageBox.Icon.Warning)
+            dialog.setWindowTitle("Проверка служб")
+            dialog.setTextFormat(Qt.TextFormat.PlainText)
+            dialog.setText("Не удалось применить решения:\n" + "\n".join(service_errors))
+            dialog.exec()
 
         if self.settings_window is not None and self.settings_window.isVisible():
             self.settings_window.refresh_decision_lists()

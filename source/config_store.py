@@ -27,6 +27,10 @@ class Paths:
     base_tasks: Path
     icon: Path
 
+    @property
+    def base_services(self) -> Path:
+        return self.app / "BaseServices.ini"
+
     @classmethod
     def create(cls) -> "Paths":
         root = application_directory()
@@ -59,6 +63,9 @@ DEFAULT_SETTINGS = {
         "MonitorTasksWindows": "1",
         "MonitorTasksMicrosoft": "1",
         "MonitorTasksThirdParty": "1",
+        "MonitorServicesWindows": "1",
+        "MonitorServicesMicrosoft": "1",
+        "MonitorServicesThirdParty": "1",
         "Registry": "1",
         "ShowReview": "1",
         "NotifyDeniedAgain": "1",
@@ -213,6 +220,14 @@ class ConfigStore:
 
     def task_baseline_is_current(self) -> bool:
         return self._read(self.paths.base_tasks).get("Schema", "Version", fallback="") == "COM-1"
+
+    def load_service_baseline(self) -> tuple[dict[str, str], dict[str, str]]:
+        parser = self._read(self.paths.base_services)
+        return tuple(dict(parser.items(section)) if parser.has_section(section) else {}
+                     for section in ("BaseServices", "Details"))
+
+    def save_service_baseline(self, baseline: dict[str, str], details: dict[str, str]) -> None:
+        self._write_sections(self.paths.base_services, {"BaseServices": baseline, "Details": details})
 
     def load_task_details(self) -> tuple[bool, dict[str, str]]:
         parser = self._read(self.paths.base_tasks)

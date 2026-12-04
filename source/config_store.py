@@ -56,6 +56,9 @@ DEFAULT_SETTINGS = {
         "MonitorTimeTasks": "60000",
         "PersistentBaseline": "1",
         "MonitorTasks": "1",
+        "MonitorTasksWindows": "1",
+        "MonitorTasksMicrosoft": "1",
+        "MonitorTasksThirdParty": "1",
         "Registry": "1",
         "ShowReview": "1",
         "NotifyDeniedAgain": "1",
@@ -211,15 +214,29 @@ class ConfigStore:
     def task_baseline_is_current(self) -> bool:
         return self._read(self.paths.base_tasks).get("Schema", "Version", fallback="") == "COM-1"
 
-    def save_task_baseline(self, tasks: Dict[str, str], *, migrate: bool = False) -> None:
+    def load_task_details(self) -> tuple[bool, dict[str, str]]:
+        parser = self._read(self.paths.base_tasks)
+        current = parser.get("Schema", "DetailsVersion", fallback="") == "1"
+        return current, dict(parser.items("Details")) if current and parser.has_section("Details") else {}
+
+    def save_task_baseline(
+        self, tasks: Dict[str, str], *, migrate: bool = False,
+        details: dict[str, str] | None = None,
+    ) -> None:
         path = self.paths.base_tasks
         sections = {"BaseTasks": tasks}
-        if migrate:
-            backup = path.with_suffix(path.suffix + ".pre-com.bak")
+        com_current = self.task_baseline_is_current()
+        details_current, previous_details = self.load_task_details()
+        if migrate or (details is not None and not details_current and com_current):
+            suffix = ".pre-com.bak" if migrate else ".pre-details.bak"
+            backup = path.with_suffix(path.suffix + suffix)
             if path.exists() and not backup.exists():
                 temp = backup.with_suffix(backup.suffix + ".tmp")
                 temp.write_bytes(path.read_bytes())
                 os.replace(temp, backup)
-        if migrate or self.task_baseline_is_current():
+        if migrate or com_current:
             sections["Schema"] = {"Version": "COM-1"}
+            if details is not None or details_current:
+                sections["Schema"]["DetailsVersion"] = "1"
+                sections["Details"] = details if details is not None else previous_details
         self._write_sections(path, sections)

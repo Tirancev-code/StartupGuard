@@ -10,12 +10,20 @@ from scanners import stable_hash
 
 TASK_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 NOT_FOUND = {0x80070002, 0x80070003}
+TASK_CATEGORIES = {
+    "MonitorTasksWindows": "Windows",
+    "MonitorTasksMicrosoft": "Microsoft",
+    "MonitorTasksThirdParty": "Сторонние",
+}
+TASK_FIELDS = ("Команда", "Состояние", "Триггер", "Параметры запуска")
 
 
 @dataclass(frozen=True)
 class TaskEntry:
     command: str
     fingerprint: str
+    category: str = "MonitorTasksThirdParty"
+    fields: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -33,6 +41,21 @@ class TaskDeletion:
 
 def is_system_task(path: str) -> bool:
     return path.casefold().startswith("\\microsoft\\windows\\")
+
+
+def task_category(path: str, author: str = "") -> str:
+    if is_system_task(path):
+        return "MonitorTasksWindows"
+    parts = path.casefold().strip("\\").split("\\")
+    microsoft_author = author.strip().casefold()
+    if (
+        parts[0] in {"microsoft", "microsoft office", "microsoft edge"}
+        or parts[-1].startswith(("microsoftedge", "microsoft edge", "microsoft office", "office "))
+        or microsoft_author in {"microsoft", "microsoft corporation"}
+        or microsoft_author.startswith("microsoft\\")
+    ):
+        return "MonitorTasksMicrosoft"
+    return "MonitorTasksThirdParty"
 
 
 def _hresults(error: Exception) -> tuple[int, ...]:
@@ -80,6 +103,23 @@ def _path_parts(path: str) -> tuple[str, str]:
     return parent or "\\", name
 
 
+def _summary(section: ET.Element | None) -> str:
+    if section is None:
+        return "—"
+    parts: list[str] = []
+
+    def visit(node: ET.Element, prefix: str = "") -> None:
+        name = prefix + node.tag.rsplit("}", 1)[-1]
+        parts.extend(f"{name}@{key}={value}" for key, value in sorted(node.attrib.items()))
+        if not len(node):
+            parts.append(f"{name}={node.text}" if node.text else name)
+        for child in node:
+            visit(child, name + "/")
+
+    visit(section)
+    return "; ".join(parts) or "—"
+
+
 def _entry(task, path: str) -> TaskEntry:
     root = ET.fromstring(task.Xml)
     actions = root.find(_qualified("Actions"))
@@ -87,12 +127,17 @@ def _entry(task, path: str) -> TaskEntry:
         raise ValueError("Invalid task XML")
 
     display = []
+    commands = []
+    launch = []
     for action in actions:
         kind = action.tag.rsplit("}", 1)[-1]
         if kind == "Exec":
             command = action.findtext(_qualified("Command"), "")
             arguments = action.findtext(_qualified("Arguments"), "")
             directory = action.findtext(_qualified("WorkingDirectory"), "")
+            commands.append(command or kind)
+            if arguments or directory:
+                launch.append(f"{len(commands)}. Аргументы: {arguments or '—'}; рабочая папка: {directory or '—'}")
             text = " ".join(part for part in (command, arguments) if part)
             if directory:
                 text += f" (Рабочая папка: {directory})"
@@ -100,6 +145,7 @@ def _entry(task, path: str) -> TaskEntry:
         else:
             identifier = action.findtext(_qualified("ClassId")) or action.get("id")
             display.append(f"{kind}: {identifier}" if identifier else kind)
+            commands.append(display[-1])
 
     definition = ET.Element("Definition")
     for name in ("Actions", "Triggers", "Principals", "Settings"):
@@ -114,7 +160,14 @@ def _entry(task, path: str) -> TaskEntry:
         definition.append(section)
     xml = ET.canonicalize(ET.tostring(definition, encoding="unicode"))
     enabled = int(bool(task.Enabled))
-    return TaskEntry("; ".join(display), stable_hash(f"{path}|{enabled}|{xml}"))
+    # Keep COM-1 fingerprints: only definition sections and Enabled, never runtime properties.
+    author = root.findtext(f"{_qualified('RegistrationInfo')}/{_qualified('Author')}", "")
+    launch.extend(_summary(root.find(_qualified(name))) for name in ("Principals", "Settings"))
+    return TaskEntry(
+        "; ".join(display), stable_hash(f"{path}|{enabled}|{xml}"), task_category(path, author),
+        ("; ".join(commands) or "—", "включено" if enabled else "отключено",
+         _summary(root.find(_qualified("Triggers"))), "; ".join(launch)),
+    )
 
 
 def _walk(folder, path: str, entries: dict[str, TaskEntry], errors: list[str]) -> None:

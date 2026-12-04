@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import threading
 from time import monotonic
@@ -10,7 +11,7 @@ from typing import Dict, Iterable, List
 
 from config_store import ConfigStore, Paths
 from scanners import delete_registry_value, delete_task, scan_folders, scan_registry, scan_tasks
-from task_scanner import TaskDeletion, TaskEntry, TaskSnapshot, is_system_task
+from task_scanner import TASK_CATEGORIES, TASK_FIELDS, TaskDeletion, TaskEntry, TaskSnapshot, is_system_task
 
 
 RULE_VALUE = "*"
@@ -30,6 +31,7 @@ class ReviewItem:
     status: str
     item_hash: str
     allowed: bool
+    task_changes: str = ""
 
 
 class MonitorEngine:
@@ -52,6 +54,9 @@ class MonitorEngine:
         self.task_baseline_current = False
         self.task_baseline_created_this_snapshot = False
         self.task_rechecks: set[str] = set()
+        self.task_dismissed: dict[str, str] = {}
+        self.task_details_current = False
+        self.task_details: dict[str, dict[str, list[str]]] = {}
         self.last_log_entries: Dict[
             tuple[str, str, str, str, str],
             datetime,
@@ -72,6 +77,20 @@ class MonitorEngine:
                 self.create_baselines_if_needed()
             self.base_folders, self.base_registry, self.base_tasks = self.store.load_baselines()
             self.task_baseline_current = self.store.task_baseline_is_current()
+            self.task_details_current, raw_details = self.store.load_task_details()
+            if self.task_details_current:
+                self.task_details = {}
+                for key, value in raw_details.items():
+                    try:
+                        fields = json.loads(value)
+                    except ValueError:
+                        continue
+                    if isinstance(fields, dict):
+                        self.task_details[key] = {
+                            fingerprint: values for fingerprint, values in fields.items()
+                            if isinstance(values, list) and len(values) == len(TASK_FIELDS)
+                            and all(isinstance(text, str) for text in values)
+                        }
 
     def create_baselines_if_needed(self) -> None:
         if self.settings.get("PersistentBaseline", "1") != "1":
@@ -164,6 +183,9 @@ class MonitorEngine:
         status: str,
     ) -> None:
         now = datetime.now()
+        if item_type == "task":
+            key = key.replace(" | ", " │ ")
+            detail = detail.replace(" | ", " │ ").replace("\n", "; ")
 
         safe = [
             part.replace("\r", " ").replace("\n", " ")
@@ -229,14 +251,22 @@ class MonitorEngine:
                 display = key.rsplit("|", 1)[-1] or "(Default)"
                 self._process_item(items, key, display, "reg", key, item_hash, self.base_registry)
             for name, entry in current_tasks.items():
-                if name in self.task_rechecks and name not in self.cancelled:
+                if self.task_dismissed.get(name) == entry.fingerprint:
+                    continue
+                self.task_dismissed.pop(name, None)
+                if name in self.task_rechecks:
                     items.append(self._changed_task(name, entry))
                 else:
+                    changes = self._task_changes(name, entry, self.denied.get(name) or self.allowed.get(name) or self.base_tasks.get(name))
+                    previous_count = len(items)
                     self._process_item(
                         items, name, name, "task", entry.command, entry.fingerprint,
                         self.base_tasks if self.task_baseline_current else {},
                         task_auto_delete=(self.task_snapshot is not None and not self.task_snapshot.errors),
+                        task_changes=changes,
                     )
+                    if len(items) > previous_count and not items[-1].task_changes:
+                        items[-1].task_changes = changes
 
             if self.settings.get("ShowReview", "1") == "0":
                 remaining: List[ReviewItem] = []
@@ -273,7 +303,7 @@ class MonitorEngine:
             return items
 
     def _current_tasks(self) -> dict[str, TaskEntry]:
-        if self.settings.get("MonitorTasks", "1") != "1":
+        if self.settings.get("MonitorTasks", "1") != "1" or not self._monitored_categories():
             self.last_task_scan = None
             self.task_snapshot = None
             return {}
@@ -287,18 +317,29 @@ class MonitorEngine:
             if not snapshot.errors:
                 self.cached_tasks = snapshot.entries.copy()
                 self.task_rechecks.intersection_update(snapshot.entries)
-                if migration_pending:
-                    hashes = {path: entry.fingerprint for path, entry in snapshot.entries.items()}
+                self.task_dismissed = {path: fingerprint for path, fingerprint in self.task_dismissed.items()
+                                       if path in snapshot.entries and snapshot.entries[path].fingerprint == fingerprint}
+                if migration_pending or (self.task_baseline_current and not self.task_details_current):
+                    hashes = ({path: entry.fingerprint for path, entry in snapshot.entries.items()}
+                              if migration_pending else self.base_tasks)
+                    details = {
+                        path: {entry.fingerprint: list(entry.fields)}
+                        for path, entry in snapshot.entries.items()
+                        if entry.fields and entry.fingerprint in (hashes.get(path), self.allowed.get(path), self.denied.get(path))
+                    }
                     try:
-                        self.store.save_task_baseline(hashes, migrate=True)
+                        self._save_task_details(hashes, details, migrate=migration_pending)
                     except OSError as error:
                         detail = f"Не удалось сохранить базу заданий ({type(error).__name__})"
                         snapshot = TaskSnapshot(snapshot.entries, (detail,))
                     else:
                         self.base_tasks = hashes
                         self.task_baseline_current = True
-                        self.task_baseline_created_this_snapshot = True
-                        self.log("TASK_BASELINE_MIGRATED", "task", "BaseTasks.ini", f"Переход на COM; задач: {len(hashes)}", "SUCCESS")
+                        self.task_details_current = True
+                        self.task_details = details
+                        self.task_baseline_created_this_snapshot = migration_pending
+                        detail = "Переход на COM" if migration_pending else "Добавлены сведения о конфигурации заданий"
+                        self.log("TASK_BASELINE_MIGRATED", "task", "BaseTasks.ini", f"{detail}; задач: {len(hashes)}", "SUCCESS")
 
             self.task_snapshot = snapshot
             for detail in snapshot.errors:
@@ -306,13 +347,30 @@ class MonitorEngine:
 
         if migration_pending or self.task_baseline_created_this_snapshot or self.task_snapshot is None:
             return {}
-        if self.task_snapshot.errors:
-            return self.task_snapshot.entries.copy()
-        return self.cached_tasks.copy()
+        entries = self.task_snapshot.entries if self.task_snapshot.errors else self.cached_tasks
+        categories = self._monitored_categories()
+        return {key: entry for key, entry in entries.items() if entry.category in categories}
 
-    @staticmethod
-    def _changed_task(path: str, entry: TaskEntry) -> ReviewItem:
-        return ReviewItem(path, path, "task", entry.command, "Modified", entry.fingerprint, False)
+    def _monitored_categories(self) -> frozenset[str]:
+        return frozenset(key for key in TASK_CATEGORIES if self.settings.get(key, "1") == "1")
+
+    def _save_task_details(self, hashes, details, *, migrate=False) -> None:
+        self.store.save_task_baseline(hashes, migrate=migrate, details={
+            path: json.dumps(fields, ensure_ascii=False) for path, fields in details.items()
+        })
+
+    def _task_changes(self, path: str, entry: TaskEntry, previous: str | None) -> str:
+        if not previous or previous in (entry.fingerprint, RULE_VALUE):
+            return ""
+        before = self.task_details.get(path, {}).get(previous)
+        if not before or not entry.fields:
+            return "Предыдущие сведения о конфигурации недоступны."
+        return "\n".join(f"{label}: {old} → {new}" for label, old, new in zip(TASK_FIELDS, before, entry.fields)
+                         if old != new) or "Изменились другие поля определения задания."
+
+    def _changed_task(self, path: str, entry: TaskEntry, previous: str | None = None) -> ReviewItem:
+        return ReviewItem(path, path, "task", entry.command, "Modified", entry.fingerprint, False,
+                          self._task_changes(path, entry, previous or self.base_tasks.get(path)))
 
     @staticmethod
     def _matching_decision_rule(
@@ -437,6 +495,7 @@ class MonitorEngine:
         baseline: Dict[str, str],
         *,
         task_auto_delete: bool = True,
+        task_changes: str = "",
     ) -> None:
         if key in self.cancelled:
             return
@@ -491,7 +550,7 @@ class MonitorEngine:
                 "DETECT_DENIED_RULE",
                 item_type,
                 key,
-                f"{detail} | Rule: {denied_rule}",
+                f"{task_changes or detail} | Rule: {denied_rule}",
                 "DENIED_RULE_MATCHED",
             )
             output.append(item)
@@ -533,7 +592,7 @@ class MonitorEngine:
                 event,
                 item_type,
                 key,
-                detail,
+                task_changes or detail,
                 status.upper().replace(
                     " ",
                     "_",
@@ -570,7 +629,7 @@ class MonitorEngine:
                 "DETECT_MODIFIED",
                 item_type,
                 key,
-                detail,
+                task_changes or detail,
                 "ALLOWED_ITEM_MODIFIED",
             )
             output.append(
@@ -594,7 +653,7 @@ class MonitorEngine:
                 "DETECT_MODIFIED",
                 item_type,
                 key,
-                detail,
+                task_changes or detail,
                 "BASELINE_ITEM_MODIFIED",
             )
             output.append(
@@ -642,17 +701,20 @@ class MonitorEngine:
                     self.denied.pop(item.key, None)
                     if item.item_type == "task":
                         self.task_rechecks.discard(item.key)
+                        self._remember_task_fields(item)
                     self.log("REVIEW_ALLOW", item.item_type, item.key, item.detail, "SUCCESS")
                 else:
                     if item.item_type == "task":
                         confirmed = (item.key, item.item_hash) in confirmed_system_tasks
                         if is_system_task(item.key) and not confirmed:
+                            self.task_dismissed[item.key] = item.item_hash
                             continue
                         result = self._remove_task(item, system_confirmed=confirmed)
                         if result.state == "changed" and result.entry is not None:
-                            changed.append(self._changed_task(item.key, result.entry))
+                            changed.append(self._changed_task(item.key, result.entry, item.item_hash))
                             continue
                         if result.state == "failed":
+                            self.task_dismissed[item.key] = item.item_hash
                             continue
                         if from_task_baseline:
                             self.base_tasks.pop(item.key, None)
@@ -666,12 +728,56 @@ class MonitorEngine:
                 self.store.save_task_baseline(self.base_tasks)
         return changed
 
+    def _remember_task_fields(self, item: ReviewItem) -> None:
+        if self.task_snapshot is None:
+            return
+        entry = self.task_snapshot.entries.get(item.key)
+        if entry is None or entry.fingerprint != item.item_hash or not entry.fields:
+            return
+        known = self.task_details.setdefault(item.key, {})
+        fields = {fingerprint: value for fingerprint, value in known.items()
+                  if fingerprint == self.base_tasks.get(item.key)}
+        fields[item.item_hash] = list(entry.fields)
+        self.task_details[item.key] = fields
+        if self.task_details_current:
+            try:
+                self._save_task_details(self.base_tasks, self.task_details)
+            except OSError as error:
+                self.log("TASK_SCAN_ERROR", "task", "BaseTasks.ini", type(error).__name__, "WARNING")
+
+    def delete_base_task(self, item: ReviewItem, *, system_confirmed: bool = False) -> TaskDeletion:
+        with self.lock:
+            if is_system_task(item.key) and not system_confirmed:
+                result = TaskDeletion("failed", error="Требуется отдельное подтверждение системного задания")
+                self.log("REMOVE_TASK", "task", item.key, result.error, "FAILED")
+                return result
+            if self.base_tasks.get(item.key) != item.item_hash:
+                result = TaskDeletion("failed", error="Контрольная запись изменилась; обновите список")
+                self.log("REMOVE_TASK", "task", item.key, result.error, "FAILED")
+                return result
+            result = self._remove_task(item, system_confirmed=system_confirmed, manual=True)
+            if result.state == "deleted":
+                baseline = self.base_tasks.copy()
+                baseline.pop(item.key)
+                try:
+                    self.store.save_task_baseline(baseline)
+                except OSError as error:
+                    detail = f"Задание удалено, но контрольная запись сохранена: {type(error).__name__}"
+                    self.log("REMOVE_TASK", "task", item.key, detail, "WARNING")
+                    return TaskDeletion("deleted", error=detail)
+                self.base_tasks = baseline
+            return result
+
     def cancel_review(self, items: Iterable[ReviewItem]) -> None:
         expiry = datetime.now() + timedelta(minutes=60)
         with self.lock:
             for item in items:
-                self.cancelled[item.key] = expiry
-                self.log("REVIEW_CANCEL", item.item_type, item.key, item.detail, "SUPPRESSED_60_MINUTES")
+                if item.item_type == "task":
+                    self.task_dismissed[item.key] = item.item_hash
+                    self.log("REVIEW_CANCEL", "task", item.key, item.detail, "TASK_UNCHANGED_SUPPRESSED")
+                else:
+                    self.cancelled[item.key] = expiry
+                    self.log("REVIEW_CANCEL", item.item_type, item.key, item.detail, "SUPPRESSED_60_MINUTES")
 
     def _clean_cancelled(self) -> None:
         now = datetime.now()
@@ -683,10 +789,13 @@ class MonitorEngine:
             return
         result = self._remove_task(item)
         if result.state == "changed" and result.entry is not None:
-            output.append(self._changed_task(item.key, result.entry))
+            output.append(self._changed_task(item.key, result.entry, item.item_hash))
 
-    def _remove_task(self, item: ReviewItem, *, system_confirmed: bool = False) -> TaskDeletion:
-        if self.settings.get("MonitorTasks", "1") != "1":
+    def _remove_task(self, item: ReviewItem, *, system_confirmed: bool = False, manual: bool = False) -> TaskDeletion:
+        previous = self.task_snapshot.entries.get(item.key) if self.task_snapshot is not None else None
+        if previous is not None and previous.fingerprint == item.item_hash and previous.fields:
+            self.task_details.setdefault(item.key, {})[item.item_hash] = list(previous.fields)
+        if not manual and self.settings.get("MonitorTasks", "1") != "1":
             result = TaskDeletion("failed", error="Контроль заданий выключен")
         else:
             result = delete_task(item.key, item.item_hash, system_confirmed=system_confirmed)
@@ -707,7 +816,7 @@ class MonitorEngine:
                     self.cached_tasks[item.key] = result.entry
             self.task_rechecks.add(item.key)
             status = "WARNING"
-            detail = "Задание изменилось; требуется повторная проверка"
+            detail = "Задание изменилось; требуется повторная проверка. " + self._task_changes(item.key, result.entry, item.item_hash)
         self.log("REMOVE_TASK", "task", item.key, detail, status)
         return result
 

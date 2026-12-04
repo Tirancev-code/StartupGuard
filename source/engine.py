@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 import os
 import re
 import threading
@@ -12,7 +13,10 @@ from typing import Dict, Iterable, List
 
 from config_store import ConfigStore, Paths
 from scanners import delete_registry_value, delete_task, scan_folders, scan_registry, scan_tasks
-from task_scanner import TASK_CATEGORIES, TASK_FIELDS, TRIGGER_LABELS, TaskDeletion, TaskEntry, TaskSnapshot, is_system_task
+from task_scanner import (START_BOUNDARY_TASKS, TASK_CATEGORIES, TASK_FIELDS, TRIGGER_LABELS,
+                          TaskDeletion, TaskEntry, TaskSnapshot, is_system_task, only_start_boundary_changed)
+from service_scanner import (SERVICE_ACTIONS, SERVICE_CATEGORIES, SERVICE_FIELDS, START_MODES,
+                             ServiceEntry, ServiceSnapshot, perform_action, probe_actions, scan_services)
 
 
 RULE_VALUE = "*"
@@ -59,6 +63,11 @@ class MonitorEngine:
         self.task_details_current = False
         self.task_details: dict[str, dict[str, list[str] | dict[str, str]]] = {}
         self.task_scan_requested = False
+        self.service_snapshot: ServiceSnapshot | None = None
+        self.last_service_scan: float | None = None
+        self.last_startup_scan: float | None = None
+        self.base_services, self.service_details = self.store.load_service_baseline()
+        self.service_baseline_ready = self.store.service_baseline_is_ready()
         self.last_log_entries: Dict[
             tuple[str, str, str, str, str],
             datetime,
@@ -186,7 +195,7 @@ class MonitorEngine:
         status: str,
     ) -> None:
         now = datetime.now()
-        if item_type == "task":
+        if item_type in ("task", "service"):
             key = key.replace(" | ", " │ ")
             detail = detail.replace(" | ", " │ ").replace("\n", "; ")
 
@@ -209,7 +218,7 @@ class MonitorEngine:
             )
 
             if (
-                previous_time is not None
+                event != "SERVICE_ACTION" and previous_time is not None
                 and now - previous_time
                 < timedelta(seconds=60)
             ):
@@ -239,12 +248,33 @@ class MonitorEngine:
 
             self._trim_log_to_size()
 
-    def monitor_tick(self) -> List[ReviewItem]:
+    def interval(self, key: str) -> float:
+        return int(self.settings[key]) / 1000
+
+    def _remaining(self, last: float | None, key: str) -> float:
+        return 0 if last is None else last + self.interval(key) - monotonic()
+
+    def next_monitor_delay(self) -> float:
+        delays = [self._remaining(self.last_startup_scan, "MonitorTime"),
+                  self._remaining(self.last_service_scan, "MonitorTimeServices")]
+        if self.settings.get("MonitorTasks", "1") == "1":
+            delays.append(0 if self.task_scan_requested else self._remaining(self.last_task_scan, "MonitorTimeTasks"))
+        return max(0, min(delays))
+
+    def startup_scan_due(self) -> bool:
+        return self._remaining(self.last_startup_scan, "MonitorTime") <= 0
+
+    def monitor_tick(self, *, scan_startup: bool = True) -> List[ReviewItem]:
+        # SCM may block; the worker serializes operations without holding the GUI's engine lock.
+        fresh_services = (scan_services() if self._remaining(self.last_service_scan, "MonitorTimeServices") <= 0
+                          else None)
         with self.lock:
             self.allowed, self.denied = self.store.load_allowed_denied()
             self._clean_cancelled()
-            current_files = scan_folders(self.folders)
-            current_registry = scan_registry(self.registry_tokens) if self.settings.get("Registry", "1") == "1" else {}
+            current_files = scan_folders(self.folders) if scan_startup else {}
+            current_registry = scan_registry(self.registry_tokens) if scan_startup and self.settings.get("Registry", "1") == "1" else {}
+            if scan_startup:
+                self.last_startup_scan = monotonic()
             current_tasks = self._current_tasks()
 
             items: List[ReviewItem] = []
@@ -260,6 +290,8 @@ class MonitorEngine:
                 if name in self.task_rechecks:
                     items.append(self._changed_task(name, entry))
                 else:
+                    if self._ignore_task_start_boundary(name, entry):
+                        continue
                     changes = self._task_changes(name, entry, self.denied.get(name) or self.allowed.get(name) or self.base_tasks.get(name))
                     previous_count = len(items)
                     self._process_item(
@@ -271,12 +303,14 @@ class MonitorEngine:
                     if len(items) > previous_count and not items[-1].task_changes:
                         items[-1].task_changes = changes
 
+            self._process_services(items, fresh_services)
+
             if self.settings.get("ShowReview", "1") == "0":
                 remaining: List[ReviewItem] = []
 
                 for item in items:
-                    if item.item_type == "task":
-                        # Task decisions, including protection and stale checks, were handled above.
+                    if item.item_type in ("task", "service"):
+                        # Services always require explicit confirmation; task protection is handled above.
                         remaining.append(item)
                         continue
                     denied_rule = self._matching_decision_rule(
@@ -305,13 +339,160 @@ class MonitorEngine:
 
             return items
 
+    def _service_enabled(self, category: str) -> bool:
+        return self.settings.get(category, "1") == "1"
+
+    def _process_services(self, items: list[ReviewItem], fresh: ServiceSnapshot | None) -> None:
+        if fresh is not None:
+            if fresh != self.service_snapshot:
+                self.service_snapshot = fresh
+            self.last_service_scan = monotonic()
+            for detail in fresh.errors:
+                self.log("SERVICE_SCAN_ERROR", "service", "SCM", detail, "WARNING" if fresh.entries else "FAILED")
+        snapshot = self.service_snapshot
+        if snapshot is None:
+            return
+        if not any(self._service_enabled(category) for category in SERVICE_CATEGORIES):
+            return  # Keep the inventory available for manual management.
+        if not self.service_baseline_ready:
+            if snapshot.errors:
+                return
+            baseline = {key: entry.fingerprint for key, entry in snapshot.entries.items()}
+            details = self.service_details.copy()
+            for key, entry in snapshot.entries.items():
+                previous = self.denied.get(key) or self.allowed.get(key)
+                fields = self._service_fields(key, previous)
+                known = {previous: fields} if previous and fields else {}
+                known[entry.fingerprint] = entry.fields
+                details[key] = json.dumps(known, ensure_ascii=False)
+            try:
+                self.store.save_service_baseline(baseline, details)
+            except OSError as error:
+                self.log("SERVICE_SCAN_ERROR", "service", "BaseServices.ini", type(error).__name__, "FAILED")
+                return
+            self.base_services, self.service_details = baseline, details
+            self.service_baseline_ready = True
+            self.log("SERVICE_BASELINE", "service", "BaseServices.ini", f"Служб в исходном списке: {len(baseline)}", "SUCCESS")
+
+        for key, entry in snapshot.entries.items():
+            if not self._service_enabled(entry.category):
+                continue
+            fingerprint = entry.fingerprint
+            if self.denied.get(key) == fingerprint and entry.start_type == 4:
+                continue  # The requested restriction is already in place.
+            previous = self.denied.get(key) or self.allowed.get(key) or self.base_services.get(key)
+            fields = self._service_fields(key, previous)
+            changes = "\n".join(f"{label}: {old} → {new}" for label, old, new in zip(SERVICE_FIELDS, fields, entry.fields)
+                                if old != new) if fields else ""
+            start = len(items)
+            self._process_item(items, key, entry.name, "service", entry.command, fingerprint, self.base_services,
+                               task_changes=changes)
+            if len(items) > start:
+                items[-1].task_changes = changes
+
+    def service_menu_actions(self, entry: ServiceEntry) -> set[str]:
+        available, errors = probe_actions(entry)
+        for action, error in errors.items():
+            self.log("SERVICE_PROBE", "service", entry.key, f"{SERVICE_ACTIONS.get(action, action)}: {error}", "WARNING")
+        allowed, denied = self.store.load_allowed_denied()
+        if entry.key in denied:
+            available.difference_update(("start", "restart", "auto", "delayed", "manual"))
+            if entry.start_type == 4 and denied[entry.key] == entry.fingerprint:
+                available.discard("deny")
+        if allowed.get(entry.key) == entry.fingerprint and entry.key not in denied:
+            available.discard("allow")
+        return available
+
+    def manage_service(self, entry: ServiceEntry, action: str, *, system_confirmed: bool = False) -> str:
+        with self.lock:
+            self.allowed, self.denied = self.store.load_allowed_denied()
+            denied_before = self.denied.get(entry.key)
+            blocked = denied_before is not None and action in ("start", "restart", "auto", "delayed", "manual")
+        if blocked:
+            observed, error = None, "Служба запрещена. Сначала разрешите её явно."
+        else:
+            observed, error = perform_action(entry, action, system_confirmed=system_confirmed)
+
+        with self.lock:
+            if observed is None:
+                # The SCM call may have partially succeeded; refresh without accepting anything.
+                self.last_service_scan = None
+            else:
+                snapshot = self.service_snapshot
+                entries = dict(snapshot.entries) if snapshot else {}
+                entries[entry.key] = observed
+                updated = ServiceSnapshot(entries, snapshot.errors if snapshot else ())
+                if updated != snapshot:
+                    self.service_snapshot = updated
+                try:
+                    self._record_service_action(entry, observed, action)
+                except OSError as exc:
+                    error = f"Операция SCM выполнена, но не удалось сохранить решение: {type(exc).__name__}"
+                    self.base_services, self.service_details = self.store.load_service_baseline()
+                    self.allowed, self.denied = self.store.load_allowed_denied()
+            label = SERVICE_ACTIONS.get(action, action)
+            detail = error or "выполнено"
+            if not error and observed is not None:
+                if action in START_MODES or action == "deny":
+                    detail = f"{entry.start_label} → {observed.start_label}"
+                elif action == "allow":
+                    detail = "текущая конфигурация разрешена"
+            self.log("SERVICE_ACTION", "service", entry.key, f"{label}: {detail}", "FAILED" if error else "SUCCESS")
+        return error
+
+    def _record_service_action(self, before: ServiceEntry, after: ServiceEntry, action: str) -> None:
+        key = before.key
+        self.allowed, self.denied = self.store.load_allowed_denied()
+        allowed, denied = self.allowed.copy(), self.denied.copy()
+        old_details = self.service_details.get(key)
+        old_base = self.base_services.get(key)
+        if action == "allow":
+            self.allowed[key] = after.fingerprint
+            self.denied.pop(key, None)
+        elif action == "deny":
+            self.denied[key] = after.fingerprint
+            self.allowed.pop(key, None)
+        elif action in START_MODES:
+            target = self.denied if key in self.denied else self.allowed if key in self.allowed else self.base_services
+            previous = target.get(key)
+            if previous != before.fingerprint:
+                fields = self._service_fields(key, previous)
+                if len(fields) != len(SERVICE_FIELDS):
+                    return  # No trusted configuration to update; keep the service pending review.
+                # Apply only the startup-mode edit to the previously trusted command and account.
+                after = replace(after, command=fields[1], account=fields[2])
+            target[key] = after.fingerprint
+        else:
+            return  # Runtime state is not part of the fingerprint.
+        self._remember_service(after)
+        if old_details != self.service_details.get(key) or old_base != self.base_services.get(key):
+            self.store.save_service_baseline(self.base_services, self.service_details, ready=self.service_baseline_ready)
+        if (allowed, denied) != (self.allowed, self.denied):
+            self.store.save_allowed_denied(self.allowed, self.denied)
+        self.cancelled.pop(key, None)
+
+    def _service_fields(self, key: str, fingerprint: str | None) -> tuple[str, ...]:
+        try:
+            fields = json.loads(self.service_details.get(key, "{}")).get(fingerprint, ())
+        except (ValueError, AttributeError):
+            return ()
+        return tuple(fields) if isinstance(fields, list) and all(isinstance(value, str) for value in fields) else ()
+
+    def _remember_service(self, entry: ServiceEntry) -> None:
+        key = entry.key
+        baseline_hash = self.base_services.get(key)
+        baseline_fields = self._service_fields(key, baseline_hash)
+        fields = {baseline_hash: baseline_fields} if baseline_hash and baseline_fields else {}
+        fields[entry.fingerprint] = entry.fields
+        self.service_details[key] = json.dumps(fields, ensure_ascii=False)
+
     def _current_tasks(self) -> dict[str, TaskEntry]:
         if self.settings.get("MonitorTasks", "1") != "1":
             self.last_task_scan = None
             self.task_snapshot = None
             return {}
 
-        interval = int(self.settings.get("MonitorTimeTasks", "60000")) / 1000
+        interval = self.interval("MonitorTimeTasks")
         migration_pending = self.settings.get("PersistentBaseline", "1") == "1" and not self.task_baseline_current
         if self.task_scan_requested or self.last_task_scan is None or monotonic() - self.last_task_scan >= interval:
             self.task_scan_requested = False
@@ -373,6 +554,16 @@ class MonitorEngine:
     @staticmethod
     def _task_field_values(entry: TaskEntry) -> list[str] | dict[str, str]:
         return entry.fields if isinstance(entry.fields, dict) else list(entry.fields)
+
+    def _ignore_task_start_boundary(self, path: str, entry: TaskEntry) -> bool:
+        if path.casefold() not in START_BOUNDARY_TASKS or path in self.denied:
+            return False
+        if self._matching_decision_rule(self.denied, path, path, "task"):
+            return False
+        previous = self.allowed.get(path, self.base_tasks.get(path) if self.task_baseline_current else None)
+        return bool(previous and previous != entry.fingerprint and only_start_boundary_changed(
+            path, entry, previous, self.task_details.get(path, {}).get(previous),
+        ))
 
     def _save_task_details(self, hashes, details, *, migrate=False) -> None:
         self.store.save_task_baseline(hashes, migrate=migrate, details={
@@ -550,6 +741,8 @@ class MonitorEngine:
             == "1"
         )
         automatic = self.settings.get("NotifyDeniedAgain", "1") != "1"
+        if item_type == "service":
+            automatic = False
         if item_type == "task":
             automatic = (
                 (automatic or self.settings.get("ShowReview", "1") == "0")
@@ -733,11 +926,21 @@ class MonitorEngine:
     def commit_review(
         self, items: Iterable[ReviewItem], *, confirmed_system_tasks: frozenset[tuple[str, str]] = frozenset(),
         from_task_baseline: bool = False,
+        confirmed_services: dict[tuple[str, str], bool] | None = None,
+        service_errors: list[str] | None = None,
     ) -> list[ReviewItem]:
         changed = []
+        other_items = []
+        for item in items:
+            if item.item_type == "service":
+                self._commit_service(item, confirmed_services or {}, service_errors)
+            else:
+                other_items.append(item)
+        if not other_items:
+            return changed
         with self.lock:
             baseline_changed = False
-            for item in items:
+            for item in other_items:
                 if item.allowed:
                     self.allowed[item.key] = item.item_hash
                     self.denied.pop(item.key, None)
@@ -769,6 +972,20 @@ class MonitorEngine:
             if baseline_changed:
                 self.store.save_task_baseline(self.base_tasks)
         return changed
+
+    def _commit_service(self, item: ReviewItem, confirmed: dict[tuple[str, str], bool], errors: list[str] | None) -> None:
+        token = (item.key, item.item_hash)
+        entry = self.service_snapshot.entries.get(item.key) if self.service_snapshot else None
+        if entry is None or entry.fingerprint != item.item_hash or not self._service_enabled(entry.category):
+            error = "Служба изменилась или больше не контролируется; дождитесь новой проверки"
+            self.log("SERVICE_ACTION", "service", item.key, error, "FAILED")
+        elif not item.allowed and token not in confirmed:
+            self.cancel_review([item])
+            return
+        else:
+            error = self.manage_service(entry, "allow" if item.allowed else "deny", system_confirmed=confirmed.get(token, False))
+        if error and errors is not None:
+            errors.append(f"{item.display_name}: {error}")
 
     def _remember_task_fields(self, item: ReviewItem) -> None:
         if self.task_snapshot is None:

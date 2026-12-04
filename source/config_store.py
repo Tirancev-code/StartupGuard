@@ -27,6 +27,10 @@ class Paths:
     base_tasks: Path
     icon: Path
 
+    @property
+    def base_services(self) -> Path:
+        return self.app / "BaseServices.ini"
+
     @classmethod
     def create(cls) -> "Paths":
         root = application_directory()
@@ -53,12 +57,16 @@ DEFAULT_SETTINGS = {
         "DefaultCheckReviewItems": "1",
         "ClearLogOnStart": "0",
         "MonitorTime": "3000",
-        "MonitorTimeTasks": "60000",
+        "MonitorTimeTasks": "30000",
+        "MonitorTimeServices": "30000",
         "PersistentBaseline": "1",
         "MonitorTasks": "1",
         "MonitorTasksWindows": "1",
         "MonitorTasksMicrosoft": "1",
         "MonitorTasksThirdParty": "1",
+        "MonitorServicesWindows": "1",
+        "MonitorServicesMicrosoft": "1",
+        "MonitorServicesThirdParty": "1",
         "Registry": "1",
         "ShowReview": "1",
         "NotifyDeniedAgain": "1",
@@ -162,8 +170,13 @@ class ConfigStore:
         result: Dict[str, str] = {}
         for section in parser.sections():
             result.update(dict(parser.items(section)))
-        result["MonitorTime"] = str(max(1500, min(60000, int(result.get("MonitorTime", "3000")))))
-        result["MonitorTimeTasks"] = str(max(10000, min(3600000, int(result.get("MonitorTimeTasks", "60000")))))
+        for key, low, high in (("MonitorTime", 1500, 60000), ("MonitorTimeTasks", 5000, 3600000),
+                               ("MonitorTimeServices", 5000, 300000)):
+            default = DEFAULT_SETTINGS["Options"][key]
+            try:
+                result[key] = str(max(low, min(high, int(result[key]))))
+            except ValueError:
+                result[key] = default
         return result
 
     def save_settings(self, settings: Dict[str, str]) -> None:
@@ -213,6 +226,19 @@ class ConfigStore:
 
     def task_baseline_is_current(self) -> bool:
         return self._read(self.paths.base_tasks).get("Schema", "Version", fallback="") == "COM-1"
+
+    def load_service_baseline(self) -> tuple[dict[str, str], dict[str, str]]:
+        parser = self._read(self.paths.base_services)
+        return tuple(dict(parser.items(section)) if parser.has_section(section) else {}
+                     for section in ("BaseServices", "Details"))
+
+    def service_baseline_is_ready(self) -> bool:
+        parser = self._read(self.paths.base_services)
+        return parser.has_section("BaseServices") and parser.get("Schema", "Ready", fallback="1") == "1"
+
+    def save_service_baseline(self, baseline: dict[str, str], details: dict[str, str], *, ready: bool = True) -> None:
+        self._write_sections(self.paths.base_services, {"BaseServices": baseline, "Details": details,
+                                                       "Schema": {"Ready": "1" if ready else "0"}})
 
     def load_task_details(self) -> tuple[bool, dict[str, str]]:
         parser = self._read(self.paths.base_tasks)

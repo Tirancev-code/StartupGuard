@@ -4,11 +4,11 @@ import ctypes
 import os
 import sys
 import threading
-import time
 from pathlib import Path
+from queue import Empty, Queue
 from typing import Optional
 
-from PySide6.QtCore import QLibraryInfo, QObject, QTranslator, Signal
+from PySide6.QtCore import QLibraryInfo, QObject, QTranslator, Signal, Slot
 from PySide6.QtGui import QAction, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
@@ -83,6 +83,15 @@ def relaunch_as_admin() -> bool:
 
 class MonitorBridge(QObject):
     review_detected = Signal(object)
+    work_finished = Signal(object, object, str)
+
+    @Slot(object)
+    def show_review(self, items):
+        self.on_review(items)
+
+    @Slot(object, object, str)
+    def finish_work(self, callback, result, error):
+        callback(result, error)
 
 
 class StartupMonitorApp:
@@ -105,6 +114,11 @@ class StartupMonitorApp:
 
         self.stop_event = threading.Event()
         self.paused_event = threading.Event()
+        self.worker_wake = threading.Event()
+        self.worker_jobs = Queue()
+
+        self.bridge = MonitorBridge()
+        self.bridge.work_finished.connect(self.bridge.finish_work)
 
         self.ui = ApplicationUI(
             self.engine,
@@ -112,12 +126,12 @@ class StartupMonitorApp:
             self.paths,
             self.toggle_monitoring,
             self.is_monitoring_paused,
+            self.submit_service_work,
+            self.worker_wake.set,
         )
 
-        self.bridge = MonitorBridge()
-        self.bridge.review_detected.connect(
-            self.ui.enqueue_review
-        )
+        self.bridge.on_review = self.ui.enqueue_review
+        self.bridge.review_detected.connect(self.bridge.show_review)
 
         self.worker = threading.Thread(
             target=self._monitor_loop,
@@ -135,43 +149,37 @@ class StartupMonitorApp:
 
     def _monitor_loop(self) -> None:
         while not self.stop_event.is_set():
-            if self.paused_event.is_set():
-                self.stop_event.wait(0.25)
+            self.worker_wake.clear()
+            try:
+                job, callback = self.worker_jobs.get_nowait()
+            except Empty:
+                pass
+            else:
+                try:
+                    result = job()
+                except Exception as exc:
+                    error = f"Ошибка фоновой операции: {type(exc).__name__}"
+                    self.engine.log("SERVICE_ACTION", "service", "SCM", error, "FAILED")
+                    self.bridge.work_finished.emit(callback, None, error)
+                else:
+                    self.bridge.work_finished.emit(callback, result, "")
                 continue
 
-            started = time.monotonic()
+            delay = None if self.paused_event.is_set() else self.engine.next_monitor_delay()
+            if delay == 0:
+                try:
+                    items = self.engine.monitor_tick(scan_startup=self.engine.startup_scan_due())
+                    if items:
+                        self.bridge.review_detected.emit(items)
+                except Exception as exc:
+                    self.engine.log("MONITOR_ERROR", "engine", type(exc).__name__, str(exc), "FAILED")
+                    self.worker_wake.wait(0.25)
+                continue
+            self.worker_wake.wait(delay)
 
-            try:
-                items = self.engine.monitor_tick()
-
-                if items:
-                    self.bridge.review_detected.emit(items)
-            except Exception as exc:
-                self.engine.log(
-                    "MONITOR_ERROR",
-                    "engine",
-                    type(exc).__name__,
-                    str(exc),
-                    "FAILED",
-                )
-
-            interval = (
-                int(
-                    self.engine.settings.get(
-                        "MonitorTime",
-                        "3000",
-                    )
-                )
-                / 1000.0
-            )
-            elapsed = time.monotonic() - started
-
-            self.stop_event.wait(
-                max(
-                    0.25,
-                    interval - elapsed,
-                )
-            )
+    def submit_service_work(self, job, callback) -> None:
+        self.worker_jobs.put((job, callback))
+        self.worker_wake.set()
 
     def _start_tray(self) -> None:
         icon = QIcon(str(self.paths.icon)) if self.paths.icon.exists() else self.qt_app.style().standardIcon(self.qt_app.style().StandardPixmap.SP_ComputerIcon)
@@ -247,6 +255,7 @@ class StartupMonitorApp:
             action_text = "Возобновить контроль"
             tooltip = f"{APP_NAME} — Контроль приостановлен"
             log_detail = "monitoring_paused"
+        self.worker_wake.set()
 
         if self.pause_action is not None:
             self.pause_action.setText(action_text)
@@ -266,6 +275,7 @@ class StartupMonitorApp:
 
     def shutdown(self) -> None:
         self.stop_event.set()
+        self.worker_wake.set()
 
         if (
             self.worker.is_alive()

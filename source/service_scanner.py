@@ -6,6 +6,7 @@ import os
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from time import monotonic, sleep
 from urllib.parse import quote
 
 from scanners import stable_hash
@@ -23,6 +24,12 @@ STATES = {
     5: "Возобновляется", 6: "Приостанавливается", 7: "Приостановлена",
 }
 SERVICE_FIELDS = ("Тип запуска", "Путь", "Учётная запись")
+START_MODES = {"auto": (2, False), "delayed": (2, True), "manual": (3, False), "disabled": (4, False)}
+SERVICE_ACTIONS = {
+    "start": "Запустить", "stop": "Остановить", "restart": "Перезапустить",
+    "auto": "Автоматически", "delayed": "Автоматически (отложенный запуск)",
+    "manual": "Вручную", "disabled": "Отключено", "allow": "Разрешить", "deny": "Запретить",
+}
 
 
 @dataclass(frozen=True)
@@ -35,6 +42,7 @@ class ServiceEntry:
     command: str
     account: str
     delayed: bool = False
+    accepts_stop: bool = False
 
     @property
     def key(self) -> str:
@@ -73,6 +81,20 @@ def service_category(command: str) -> str:
         if program_files and executable.startswith(ntpath.normpath(program_files).casefold() + "\\microsoft"):
             return "MonitorServicesMicrosoft"
     return "MonitorServicesThirdParty"
+
+
+def executable_path(command: str) -> str:
+    match = re.match(r'^"([^\"]+)"|^(.+?\.exe)(?:\s|$)', command.strip(), re.IGNORECASE)
+    if not match:
+        return ""
+    path = ntpath.expandvars(match[1] or match[2]).replace("/", "\\")
+    path = path.removeprefix("\\??\\").removeprefix("\\\\?\\")
+    root = os.environ.get("SystemRoot", r"C:\Windows")
+    if path.casefold().startswith("\\systemroot\\"):
+        path = ntpath.join(root, path[len("\\systemroot\\"):])
+    elif not ntpath.splitdrive(path)[0] and not path.startswith("\\"):
+        path = ntpath.join(root, path if "\\" in path else ntpath.join("System32", path))
+    return ntpath.normpath(path) if ntpath.isabs(path) else ""
 
 
 def _api():
@@ -117,6 +139,7 @@ def scan_services() -> ServiceSnapshot:
                 try:
                     with _handle(api, api.OpenService(manager, name, api.SERVICE_QUERY_CONFIG)) as handle:
                         entry = _entry(api, handle, name, status["DisplayName"], status["CurrentState"])
+                        entry = replace(entry, accepts_stop=bool(status.get("ControlsAccepted", 0) & 1))
                         entries[entry.key] = entry
                 except Exception as error:
                     errors.append(_diagnostic(name, error))
@@ -125,23 +148,122 @@ def scan_services() -> ServiceSnapshot:
     return ServiceSnapshot(entries, tuple(errors))
 
 
-def disable_service(name: str, fingerprint: str, *, confirmed: bool, system_confirmed: bool) -> tuple[ServiceEntry | None, str]:
-    if not confirmed:
-        return None, "Требуется подтверждение отключения запуска"
+def action_available(entry: ServiceEntry, action: str) -> bool:
+    if action == "start":
+        return entry.state == 1 and entry.start_type != 4
+    if action in ("stop", "restart"):
+        return entry.state in (4, 7) and entry.accepts_stop and (action == "stop" or entry.start_type != 4)
+    if action in START_MODES:
+        return (entry.start_type, entry.delayed) != START_MODES[action]
+    return action in ("allow", "deny")
+
+
+def _action_access(api, action: str) -> int:
+    access = api.SERVICE_QUERY_CONFIG | api.SERVICE_QUERY_STATUS
+    if action in ("start", "restart"):
+        access |= api.SERVICE_START
+    if action in ("stop", "restart"):
+        access |= api.SERVICE_STOP | api.SERVICE_ENUMERATE_DEPENDENTS
+    if action in START_MODES or action == "deny":
+        access |= api.SERVICE_CHANGE_CONFIG
+    return access
+
+
+def _status(api, handle, entry: ServiceEntry) -> ServiceEntry:
+    _kind, state, controls, *_ = api.QueryServiceStatus(handle)
+    return replace(entry, state=state, accepts_stop=bool(controls & 1))
+
+
+def _has_dependents(api, handle) -> bool:
+    return bool(api.EnumDependentServices(handle, api.SERVICE_ACTIVE))
+
+
+def probe_actions(entry: ServiceEntry) -> tuple[set[str], dict[str, str]]:
+    available, errors = set(), {}
+    results = {}
     try:
         api = _api()
         with _handle(api, api.OpenSCManager(None, None, api.SC_MANAGER_CONNECT)) as manager:
-            access = api.SERVICE_QUERY_CONFIG | api.SERVICE_CHANGE_CONFIG
-            with _handle(api, api.OpenService(manager, name, access)) as handle:
-                current = _entry(api, handle, name, "", 0)
-                if current.fingerprint != fingerprint:
-                    return None, "Конфигурация службы изменилась; дождитесь новой проверки"
-                if current.category == "MonitorServicesWindows" and not system_confirmed:
-                    return None, "Для системной службы требуется отдельное подтверждение"
-                if current.start_type != api.SERVICE_DISABLED:
-                    unchanged = api.SERVICE_NO_CHANGE
-                    api.ChangeServiceConfig(handle, unchanged, api.SERVICE_DISABLED, unchanged,
-                                            None, None, 0, None, None, None, None)
-                return replace(current, start_type=api.SERVICE_DISABLED, delayed=False), ""
+            for action in SERVICE_ACTIONS:
+                if not action_available(entry, action):
+                    continue
+                access = _action_access(api, action)
+                if access not in results:
+                    try:
+                        with _handle(api, api.OpenService(manager, entry.name, access)) as handle:
+                            results[access] = ("Есть работающие зависимые службы"
+                                               if access & api.SERVICE_ENUMERATE_DEPENDENTS and _has_dependents(api, handle)
+                                               else "")
+                    except Exception as error:
+                        results[access] = _diagnostic(entry.name, error)
+                if results[access]:
+                    errors[action] = results[access]
+                else:
+                    available.add(action)
     except Exception as error:
-        return None, _diagnostic(name, error)
+        errors["SCM"] = _diagnostic(entry.name, error)
+    return available, errors
+
+
+def _wait_for_state(api, handle, entry: ServiceEntry, target: int, pending: int) -> ServiceEntry:
+    deadline = monotonic() + 15
+    while True:
+        entry = _status(api, handle, entry)
+        if entry.state == target:
+            return entry
+        if entry.state != pending:
+            raise RuntimeError(f"Неожиданное состояние: {STATES.get(entry.state, entry.state)}")
+        if monotonic() >= deadline:
+            raise RuntimeError("Истекло время ожидания состояния службы")
+        sleep(0.25)
+
+
+def perform_action(entry: ServiceEntry, action: str, *, system_confirmed: bool = False) -> tuple[ServiceEntry | None, str]:
+    if action not in SERVICE_ACTIONS:
+        return None, "Неизвестная операция"
+    try:
+        api = _api()
+        with _handle(api, api.OpenSCManager(None, None, api.SC_MANAGER_CONNECT)) as manager:
+            with _handle(api, api.OpenService(manager, entry.name, _action_access(api, action))) as handle:
+                current = _status(api, handle, _entry(api, handle, entry.name, entry.title, entry.state))
+                if current.fingerprint != entry.fingerprint:
+                    return None, "Конфигурация службы изменилась; дождитесь новой проверки"
+                if (action != "allow" and current.category == "MonitorServicesWindows" and not system_confirmed):
+                    return None, "Для системной службы требуется отдельное подтверждение"
+                if not action_available(current, action):
+                    return None, "Действие больше недоступно для текущего состояния службы"
+
+                expected = current
+                if action in START_MODES or action == "deny":
+                    mode, delayed = START_MODES["disabled" if action == "deny" else action]
+                    expected = replace(current, start_type=mode, delayed=delayed)
+                    if mode != current.start_type:
+                        unchanged = api.SERVICE_NO_CHANGE
+                        api.ChangeServiceConfig(handle, unchanged, mode, unchanged, None, None, 0, None, None, None, None)
+                    if mode == api.SERVICE_AUTO_START:
+                        intermediate = _entry(api, handle, entry.name, entry.title, current.state)
+                        if intermediate.fingerprint != replace(expected, delayed=intermediate.delayed).fingerprint:
+                            return None, "После изменения обнаружена другая конфигурация службы"
+                        if intermediate.delayed != delayed:
+                            api.ChangeServiceConfig2(handle, api.SERVICE_CONFIG_DELAYED_AUTO_START_INFO, delayed)
+                elif action != "allow":
+                    if action in ("stop", "restart"):
+                        if _has_dependents(api, handle):
+                            return None, "Есть работающие зависимые службы; они не будут остановлены"
+                        api.ControlService(handle, api.SERVICE_CONTROL_STOP)
+                        _wait_for_state(api, handle, current, 1, 3)
+                    if action in ("start", "restart"):
+                        latest = _entry(api, handle, entry.name, entry.title, current.state)
+                        if latest.fingerprint != current.fingerprint:
+                            return None, "Конфигурация изменилась перед запуском службы"
+                        api.StartService(handle, None)
+                        _wait_for_state(api, handle, current, 4, 2)
+
+                observed = _status(api, handle, _entry(api, handle, entry.name, entry.title, current.state))
+                if observed.fingerprint != expected.fingerprint:
+                    return None, "Итоговая конфигурация не соответствует операции; отпечаток не обновлён"
+                return observed, ""
+    except RuntimeError as error:
+        return None, str(error)
+    except Exception as error:
+        return None, _diagnostic(entry.name, error)
